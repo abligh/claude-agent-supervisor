@@ -86,6 +86,8 @@ claude-agents retire AGENT                  stop it and move it to AGENTS_ROOT/.
 claude-agents revive AGENT                  move it back; it resumes where it left off
 claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run]
                                             take over a session running elsewhere
+claude-agents auth [NAME]                   the Claude account in use; switch every agent
+                                            to saved account NAME, or log in and save it
 ```
 
 In tmux, each agent is a session named by its session ID, with its one
@@ -125,6 +127,12 @@ more when the dialog goes. The command decides where alerts go: chat, mail, a
 push service (`config.example.env` sends them to a chat room). Answer the
 dialog with `claude-agents attach AGENT`.
 
+**Not answering.** An agent out of credit, or at a dialog the screen check
+missed, goes on taking messages into its queue and never reads them. When an
+idle agent's transcript has ended in a queued, unread message for 15 minutes,
+the same command runs once (`$ALERT_EVENT` `not-answering`), and once more
+(`answering`) when it reads again.
+
 **A memory ceiling per agent.** An agent's tests run as its children, so
 one runaway test can take the whole host's memory and starve every other
 agent (one reached 38 GB in four minutes). With `AGENTS_MEMORY_MAX` set (e.g.
@@ -148,11 +156,27 @@ next starts.
 **Remote Control after a login change.** When the machine's claude.ai login
 changes (a new plan, logging out and in), every session's Remote Control drops
 with "Remote Control disconnected … run /remote-control". The supervisor
-watches for that line in each agent's terminal and, once the agent is idle,
-types `/remote-control` for it (at most every 10 minutes per agent), which
-reconnects it to the account now logged in. Each start clears the pane's
-scrollback, so a line left by the previous process isn't taken for the new
-one's.
+reads that from the session's transcript, not its screen: a resumed session
+repaints an old "disconnected" line before its new connection is up, and the
+transcript carries a time, so only a record written since this process
+started counts. Once the agent is idle, Remote Control has read as down on two
+checks 15 seconds apart, and no dialog is open, it types `/remote-control` for
+it (at most every 2 minutes per agent), which reconnects it to the account now
+logged in.
+
+**Switching Claude accounts.** `claude-agents auth` shows the account in use
+and the saved ones. `claude-agents auth NAME` switches every agent to saved
+account NAME: it stops them all, saves the live login back under its own name
+first (Claude replaces the refresh token as it runs), writes NAME's in, and
+lets them resume. For a NAME not yet saved, it saves the live account, logs
+out locally, runs `claude auth login` for you to complete, and saves the
+result as NAME; if that fails, the previous account is put back, and if there
+was none the agents stay stopped rather than resume at a login prompt. It
+refuses while any other `claude` process of yours runs. A saved account is
+`~/.claude/claude-agents-account-NAME.json`, mode 600, holding the two parts
+of the login that `~/.claude.json` and `~/.claude/.credentials.json` keep, so
+it only works with `AGENTS_ENCRYPTED_HOME=yes` in `config.env`, which says
+this home is on an encrypted volume (set it only once that is checked).
 
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
 while it has a background task running makes Claude Code offer "move to
