@@ -115,9 +115,6 @@ class Config:
     cpu_weight: str = ""
     # Whether a capped scope can be made here: set by Supervisor.run's probe.
     memory_capped: bool = False
-    # Set at install, once this home is checked to be on an encrypted volume:
-    # `auth` saves login tokens only then.
-    encrypted_home: bool = False
 
     @property
     def plugins(self) -> list[str]:
@@ -153,7 +150,6 @@ def load_config(path: Path | None = None) -> Config:
         host=own.get("AGENTS_HOST", "") or socket.gethostname().split(".")[0],
         memory_max=own.get("AGENTS_MEMORY_MAX", "").strip(),
         cpu_weight=own.get("AGENTS_CPU_WEIGHT", "").strip(),
-        encrypted_home=own.get("AGENTS_ENCRYPTED_HOME", "") == "yes",
     )
 
 
@@ -1379,8 +1375,6 @@ def cmd_adopt(cfg: Config, args) -> None:
 # the live account back first (Claude replaces the refresh token as it runs),
 # writes NAME's two parts in, and lets the agents resume. No copies are made,
 # and nothing from these files is printed but account names.
-# AGENTS_ENCRYPTED_HOME is a promise, not a proof: claude owns config.env.
-# It guards against accident; the install sets it after checking from the host.
 
 ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
@@ -1484,9 +1478,6 @@ def cmd_auth(cfg: Config, args) -> None:
     name = args.name
     if not ACCOUNT_RE.match(name):
         sys.exit(f"claude-agents: account names are a-z, 0-9 and -, up to 32: {name!r}")
-    if not cfg.encrypted_home:
-        sys.exit("claude-agents: refusing: AGENTS_ENCRYPTED_HOME=yes isn't in config.env "
-                 "(set at install, once this home is checked to be on an encrypted volume)")
     agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
     agents_ok, cleared, prev = True, False, None
     for a in agents:

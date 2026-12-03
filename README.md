@@ -174,9 +174,10 @@ result as NAME; if that fails, the previous account is put back, and if there
 was none the agents stay stopped rather than resume at a login prompt. It
 refuses while any other `claude` process of yours runs. A saved account is
 `~/.claude/claude-agents-account-NAME.json`, mode 600, holding the two parts
-of the login that `~/.claude.json` and `~/.claude/.credentials.json` keep, so
-it only works with `AGENTS_ENCRYPTED_HOME=yes` in `config.env`, which says
-this home is on an encrypted volume (set it only once that is checked).
+of the login that `~/.claude.json` and `~/.claude/.credentials.json` keep.
+Like them, it is plain JSON on disk: on a host whose home directory isn't
+on an encrypted volume, every saved account's refresh token sits there
+unencrypted. Encrypt the volume that holds `/home`.
 
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
 while it has a background task running makes Claude Code offer "move to

@@ -1034,20 +1034,13 @@ def auth_home(home: Path, monkeypatch) -> Path:
     return home
 
 
-def test_auth_refuses_without_an_encrypted_home(auth_home: Path, capsys) -> None:
-    _login(auth_home, "uuid-a", "tok-a")
-    with pytest.raises(SystemExit, match="AGENTS_ENCRYPTED_HOME"):
-        ca.cmd_auth(_cfg(auth_home), _args(name="work"))
-    assert not ca.account_file("work").exists()
-
-
 def test_auth_rejects_bad_names(auth_home: Path) -> None:
     with pytest.raises(SystemExit, match="account names"):
-        ca.cmd_auth(_cfg(auth_home, encrypted_home=True), _args(name="../x"))
+        ca.cmd_auth(_cfg(auth_home), _args(name="../x"))
 
 
 def test_auth_switches_between_saved_accounts(auth_home: Path, capsys) -> None:
-    cfg = _cfg(auth_home, encrypted_home=True)
+    cfg = _cfg(auth_home)
     a = _agent(auth_home, "reviewer")
     _login(auth_home, "uuid-a", "tok-a")
     assert ca.save_live("first") == "first"
@@ -1067,7 +1060,7 @@ def test_auth_switches_between_saved_accounts(auth_home: Path, capsys) -> None:
 
 
 def test_auth_logs_in_a_new_account_and_saves_it(auth_home: Path, monkeypatch, capsys) -> None:
-    cfg = _cfg(auth_home, encrypted_home=True, claude="claude")
+    cfg = _cfg(auth_home, claude="claude")
     _login(auth_home, "uuid-a", "tok-a")
 
     def login(argv, **kw):
@@ -1084,7 +1077,7 @@ def test_auth_logs_in_a_new_account_and_saves_it(auth_home: Path, monkeypatch, c
 
 
 def test_a_failed_login_puts_the_previous_account_back(auth_home: Path, monkeypatch) -> None:
-    cfg = _cfg(auth_home, encrypted_home=True, claude="claude")
+    cfg = _cfg(auth_home, claude="claude")
     _login(auth_home, "uuid-a", "tok-a")
     monkeypatch.setattr(ca.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1))
     with pytest.raises(SystemExit, match="login` failed"):
@@ -1094,7 +1087,7 @@ def test_a_failed_login_puts_the_previous_account_back(auth_home: Path, monkeypa
 
 
 def test_auth_refuses_while_another_claude_runs(auth_home: Path, monkeypatch) -> None:
-    cfg = _cfg(auth_home, encrypted_home=True)
+    cfg = _cfg(auth_home)
     _login(auth_home, "uuid-a", "tok-a")
     monkeypatch.setattr(ca, "other_claudes", lambda cfg: [4242])
     with pytest.raises(SystemExit, match="4242"):
