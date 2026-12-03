@@ -37,6 +37,8 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
     claude-agents revive AGENT              move it back; it resumes its conversation
     claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move]
                                             take over a session running elsewhere
+    claude-agents auth [NAME]               the Claude account in use; switch to NAME,
+                                            or log in by hand and save it as NAME
 
 Settings: ~/.config/claude-agents/config.env (see config.example.env).
 """
@@ -44,6 +46,7 @@ Settings: ~/.config/claude-agents/config.env (see config.example.env).
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -67,7 +70,9 @@ QUICK_EXIT_S = 60  # an agent that dies sooner than this counts as failing to st
 # a re-login); Claude Code says so and waits for /remote-control.
 RC_LOST = "Remote Control disconnected"
 RC_ACTIVE = "/remote-control is active"
-RC_RETRY_S = 600  # between two /remote-control typed into one session
+RC_RETRY_S = 120  # between two /remote-control typed into one session, if one didn't take
+NOT_ANSWERING_S = 900  # a message queued this long and unread: say so
+RC_CONFIRM_S = 15  # Remote Control must read as down on two checks this far apart
 
 
 def _home() -> Path:
@@ -652,6 +657,68 @@ def history(name: str, lines: int = 2000) -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
+def rc_lost_record(real: Path, session: str, since_ms: int) -> bool:
+    """Whether the session's own record says its Remote Control is down: the
+    last Remote Control entry in its transcript is a "disconnected" one,
+    written after this process started (since_ms, the session file's
+    startedAt). A resumed session repaints an old "disconnected" line on its
+    screen before its new Remote Control connects, so the screen can't be
+    trusted for this; the record carries a time."""
+    path = project_dir(real) / f"{session}.jsonl"
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 2_000_000))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return False
+    for line in reversed(tail):
+        if '"system"' not in line or ("Remote Control" not in line and "remote-control" not in line):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") != "system":
+            continue
+        c = str(d.get("content", ""))
+        if d.get("subtype") == "bridge_status" or c.startswith(RC_ACTIVE):
+            return False
+        if c.startswith(RC_LOST):
+            try:
+                ts = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+            except (KeyError, ValueError):
+                return False
+            return ts * 1000 > since_ms
+    return False
+
+
+def unanswered_since(real: Path, session: str) -> float | None:
+    """When the oldest message queued for the session and not yet taken in
+    was queued (epoch seconds), or None. An agent out of credit, or on a
+    dialog, keeps taking messages into its queue and never reads them: its
+    transcript ends in queue "enqueue" records."""
+    path = project_dir(real) / f"{session}.jsonl"
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 1_000_000))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    oldest = None
+    for line in reversed(tail):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") != "queue-operation" or d.get("operation") != "enqueue":
+            break
+        try:
+            oldest = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError):
+            return None
+    return oldest
+
+
 def remote_control_lost(text: str | None) -> bool:
     """Whether the session last said its Remote Control was disconnected,
     with nothing since saying it is active again."""
@@ -722,6 +789,8 @@ class Supervisor:
         self.window_names: dict[str, str] = {}
         self.forks_reported: set[str] = set()
         self.rc_typed: dict[str, float] = {}
+        self.rc_seen: dict[str, float] = {}  # first check that read Remote Control as down
+        self.not_answering: set[str] = set()  # agents alerted as not answering
         self.stopping = False
 
     def tick(self) -> None:
@@ -747,6 +816,7 @@ class Supervisor:
             if self.cfg.alert_cmd:
                 live = p is not None and not p.dead and not agent.meta.get("stopped")
                 self._watch(agent, waiting_prompt(screen(sid)) if live else None, now)
+                self._unanswered(agent, live and live_session(p.pid).get("status") == "idle")
             if agent.meta.get("stopped"):
                 if p:
                     log(f"{agent.name}: stopped by request")
@@ -769,6 +839,23 @@ class Supervisor:
             except (RuntimeError, OSError) as exc:
                 log(f"{agent.name}: could not start: {exc}")
                 self.not_before[sid] = now + 60
+
+    def _unanswered(self, agent: Agent, live: bool) -> None:
+        """Alert once when a message has sat unread in an idle agent's queue
+        for NOT_ANSWERING_S (out of credit, or a dialog the screen check
+        missed), and once more when it reads again. A busy agent is mid-turn
+        and reads its queue after, so it doesn't count."""
+        since = unanswered_since(agent.real, agent.sid) if live else None
+        stale = since is not None and time.time() - since > NOT_ANSWERING_S
+        if stale and agent.sid not in self.not_answering:
+            if send_alert(self.cfg, agent, "not-answering",
+                          f"{agent.name} on {self.cfg.host} hasn't read a message queued "
+                          f"{_minutes(time.time() - since)} ago"):
+                self.not_answering.add(agent.sid)
+                log(f"{agent.name}: not answering; alert sent")
+        elif not stale and agent.sid in self.not_answering:
+            self.not_answering.discard(agent.sid)
+            send_alert(self.cfg, agent, "answering", f"{agent.name} on {self.cfg.host} reads again")
 
     def _watch(self, agent: Agent, what: str | None, now: float) -> None:
         """Alert once when the agent has sat at a dialog for AGENTS_ALERT_AFTER
@@ -845,8 +932,15 @@ class Supervisor:
         now = time.monotonic()
         if live.get("status") != "idle" or now < self.rc_typed.get(agent.sid, -RC_RETRY_S) + RC_RETRY_S:
             return
-        if not remote_control_lost(history(agent.sid)):
+        since = int(live.get("startedAt") or 0)
+        if not since or not rc_lost_record(agent.real, agent.sid, since):
+            self.rc_seen.pop(agent.sid, None)
             return
+        # Down on two checks RC_CONFIRM_S apart, and never typed into an open dialog.
+        first = self.rc_seen.setdefault(agent.sid, now)
+        if now - first < RC_CONFIRM_S or waiting_prompt(screen(agent.sid)):
+            return
+        self.rc_seen.pop(agent.sid, None)
         self.rc_typed[agent.sid] = now
         tmux("send-keys", "-t", f"={agent.sid}:", "-l", "/remote-control")
         tmux("send-keys", "-t", f"={agent.sid}:", "Enter")
@@ -1273,6 +1367,168 @@ def cmd_adopt(cfg: Config, args) -> None:
         log(f"{name}: not seen running yet; check `claude-agents list` and the supervisor's log")
 
 
+# --- Claude accounts ----------------------------------------------------------------
+#
+# A saved account is ~/.claude/claude-agents-account-NAME.json: the
+# "oauthAccount" of ~/.claude.json and the "claudeAiOauth" of
+# ~/.claude/.credentials.json, mode 600. Switching stops every agent, saves
+# the live account back first (Claude replaces the refresh token as it runs),
+# writes NAME's two parts in, and lets the agents resume. No copies are made,
+# and nothing from these files is printed but account names.
+
+ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def account_file(name: str) -> Path:
+    return claude_home() / f"claude-agents-account-{name}.json"
+
+
+def _live_files() -> tuple[Path, Path]:
+    return _home() / ".claude.json", claude_home() / ".credentials.json"
+
+
+def _write_600(path: Path, data: dict) -> None:
+    """Replace ``path`` whole by rename, mode 600, no copy left behind."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def live_account() -> dict | None:
+    """The live account's two parts, or None when not logged in. Stops if
+    they're a mixed pair (a crash between put_live's two renames), so one
+    account's token is never saved under the other's name."""
+    conf, cred = (read_json(p) for p in _live_files())
+    acct, oauth = conf.get("oauthAccount"), cred.get("claudeAiOauth")
+    if not isinstance(acct, dict) or not isinstance(oauth, dict) or not oauth.get("refreshToken"):
+        return None
+    if oauth.get("accountUuid") and oauth["accountUuid"] != acct.get("accountUuid"):
+        sys.exit("claude-agents: the live files are a mixed pair (token and account differ); "
+                 "log in again with `claude auth login`")
+    return {"oauthAccount": acct, "claudeAiOauth": oauth}
+
+
+def saved_accounts() -> dict[str, dict]:
+    pre, suf = "claude-agents-account-", ".json"
+    return {p.name[len(pre):-len(suf)]: read_json(p)
+            for p in sorted(claude_home().glob(f"{pre}*{suf}"))}
+
+
+def _uuid(parts: dict) -> str:
+    return str(parts.get("oauthAccount", {}).get("accountUuid", ""))
+
+
+def save_live(fallback: str | None = None) -> str | None:
+    """Save the live account under the saved name with its account ID, else
+    ``fallback``, else "account-" and the ID's first 8 characters. Returns the
+    name, or None when not logged in."""
+    live = live_account()
+    if live is None:
+        return None
+    uid = _uuid(live)
+    name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
+    name = name or fallback or "account-" + (re.sub(r"[^a-z0-9]", "", uid.lower())[:8] or "unknown")
+    _write_600(account_file(name), live)
+    return name
+
+
+def put_live(parts: dict) -> None:
+    """Write a saved account's two parts into the live files, nothing else."""
+    conf_p, cred_p = _live_files()
+    conf, cred = read_json(conf_p), read_json(cred_p)
+    conf["oauthAccount"] = parts["oauthAccount"]
+    cred["claudeAiOauth"] = parts["claudeAiOauth"]
+    _write_600(cred_p, cred)
+    _write_600(conf_p, conf)
+
+
+def clear_live() -> None:
+    """Log out locally only: drop the two parts from the live files. Not
+    `claude auth logout`, which may revoke the session server-side and so
+    kill the refresh token just saved."""
+    conf_p, cred_p = _live_files()
+    conf, cred = read_json(conf_p), read_json(cred_p)
+    conf.pop("oauthAccount", None)
+    cred.pop("claudeAiOauth", None)
+    _write_600(cred_p, cred)
+    _write_600(conf_p, conf)
+
+
+def other_claudes(cfg: Config) -> list[int]:
+    """PIDs of this user's other running claude processes."""
+    r = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", Path(cfg.claude).name[:15]],
+                       capture_output=True, text=True)
+    return [int(x) for x in r.stdout.split()]
+
+
+def cmd_auth(cfg: Config, args) -> None:
+    if args.name is None:
+        live, saved = live_account(), saved_accounts()
+        cur = next((n for n, a in saved.items() if live and _uuid(a) == _uuid(live)), None)
+        print(f"in use: {cur or ('(not saved)' if live else '(not logged in)')}")
+        print("saved: " + (", ".join(saved) or "(none)"))
+        return
+    name = args.name
+    if not ACCOUNT_RE.match(name):
+        sys.exit(f"claude-agents: account names are a-z, 0-9 and -, up to 32: {name!r}")
+    agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
+    agents_ok, cleared, prev = True, False, None
+    for a in agents:
+        a.update(stopped=True)
+    try:
+        stop(*(a.sid for a in agents))
+        if pids := other_claudes(cfg):
+            sys.exit(f"claude-agents: refusing: {len(pids)} other claude process(es) still run "
+                     f"({' '.join(map(str, pids))}); nothing changed")
+        saved = saved_accounts()
+        if name in saved:
+            if save_live() == name:
+                print(f"{name} is already in use")
+            else:
+                put_live(saved[name])
+                print(f"switched to {name}")
+            return
+        prev = save_live()
+        if prev:
+            print(f"saved the account in use as {prev}")
+        cleared = True  # before, so a failure inside clear_live is covered too
+        clear_live()
+        if subprocess.run([cfg.claude, "auth", "login"]).returncode != 0:
+            sys.exit(f"claude-agents: `claude auth login` failed; nothing saved as {name}")
+        if (live := live_account()) is None:
+            sys.exit(f"claude-agents: no login found afterwards; nothing saved as {name}")
+        if prev and _uuid(live) == _uuid(saved_accounts().get(prev, {})):
+            _write_600(account_file(prev), live)
+            cleared = False
+            sys.exit(f"claude-agents: that login is {prev} again; nothing saved as {name}")
+        _write_600(account_file(name), live)
+        cleared = False
+        print(f"logged in and saved as {name}")
+    finally:
+        # However it ended (Ctrl-C included), never resume the agents logged
+        # out: they'd sit at a login prompt the supervisor can't answer.
+        if cleared:
+            if prev:
+                put_live(saved_accounts()[prev])
+                print(f"claude-agents: {prev} is back in use", file=sys.stderr)
+            else:
+                agents_ok = False
+                print("claude-agents: nobody is logged in, so the agents stay stopped "
+                      "(`claude-agents start NAME` for each)", file=sys.stderr)
+        if agents_ok:
+            for a in agents:
+                a.update(stopped=None)
+            if agents:
+                print(f"{len(agents)} agent(s) resume within {cfg.poll:.0f}s")
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="claude-agents", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1305,6 +1561,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="seconds to wait before stopping, when adopting the session running us")
     p.add_argument("--wait", type=float, default=60.0,
                    help="seconds to wait for the supervisor to start it (0: don't)")
+    p = sub.add_parser("auth")
+    p.add_argument("name", nargs="?")
     args = ap.parse_args(argv)
     cfg = load_config()
     if args.cmd == "run":
@@ -1312,7 +1570,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         {"list": cmd_list, "attach": cmd_attach, "new": cmd_new, "fork": cmd_fork,
          "rename": cmd_rename, "restart": cmd_restart, "stop": cmd_stop, "start": cmd_start,
-         "retire": cmd_retire, "revive": cmd_revive, "adopt": cmd_adopt}[args.cmd](cfg, args)
+         "retire": cmd_retire, "revive": cmd_revive, "adopt": cmd_adopt, "auth": cmd_auth}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":

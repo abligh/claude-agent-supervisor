@@ -234,26 +234,112 @@ def test_remote_control_lost_reads_the_last_word() -> None:
     assert ca.remote_control_lost(back + lost)
 
 
+def _record(a, *entries) -> None:
+    """Append transcript records to the agent's conversation."""
+    f = ca.project_dir(a.real) / f"{a.sid}.jsonl"
+    with f.open("a") as out:
+        for e in entries:
+            out.write(json.dumps(e) + "\n")
+
+
+def _iso(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
+
+
+def _rc(content: str, t: float, **kw) -> dict:
+    return {"type": "system", "content": content, "timestamp": _iso(t), **kw}
+
+
+def test_rc_lost_record_trusts_only_this_processs_record(home: Path) -> None:
+    a = _agent(home, "reviewer")
+    started = time.time() - 100
+    since_ms = int(started * 1000)
+    assert not ca.rc_lost_record(a.real, a.sid, since_ms)
+    _record(a, _rc("Remote Control disconnected — run /remote-control", started - 50))
+    assert not ca.rc_lost_record(a.real, a.sid, since_ms)  # the previous process's
+    _record(a, _rc("Remote Control disconnected — run /remote-control", started + 10))
+    assert ca.rc_lost_record(a.real, a.sid, since_ms)
+    _record(a, _rc("/remote-control is active · Continue here", started + 20))
+    assert not ca.rc_lost_record(a.real, a.sid, since_ms)
+    _record(a, _rc("Remote Control disconnected", started + 30),
+            _rc("Remote Control connected", started + 40, subtype="bridge_status"))
+    assert not ca.rc_lost_record(a.real, a.sid, since_ms)
+
+
 def test_a_disconnected_idle_session_gets_remote_control_typed(home: Path, monkeypatch,
                                                               no_tmux) -> None:
     a = _agent(home, "reviewer")
-    live = {"sessionId": a.sid, "name": "reviewer", "status": "busy"}
+    started = time.time() - 100
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "busy",
+            "startedAt": int(started * 1000)}
     monkeypatch.setattr(ca, "live_session", lambda pid: live)
-    text = ["● Remote Control disconnected — run /remote-control\n"]
-    monkeypatch.setattr(ca, "history", lambda name, lines=2000: text[0])
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, _rc("Remote Control disconnected — run /remote-control", started + 10))
     sup = ca.Supervisor(_cfg(home))
     typed = ("send-keys", "-t", f"={a.sid}:", "-l", "/remote-control")
     sup._follow(a, ca.Pane(False, 1, ""))
     assert typed not in no_tmux  # busy: it would queue behind the turn
     live["status"] = "idle"
     sup._follow(a, ca.Pane(False, 1, ""))
+    assert typed not in no_tmux  # down on one check only
+    clock[0] += ca.RC_CONFIRM_S
+    sup._follow(a, ca.Pane(False, 1, ""))
     assert no_tmux.count(typed) == 1
+    clock[0] += ca.RC_CONFIRM_S
     sup._follow(a, ca.Pane(False, 1, ""))
     assert no_tmux.count(typed) == 1  # not again within RC_RETRY_S
-    sup.rc_typed[a.sid] -= ca.RC_RETRY_S
-    text[0] += "  /remote-control is active\n"
+    clock[0] += ca.RC_RETRY_S
+    _record(a, _rc("/remote-control is active", started + 20))
+    sup._follow(a, ca.Pane(False, 1, ""))
+    clock[0] += ca.RC_CONFIRM_S
     sup._follow(a, ca.Pane(False, 1, ""))
     assert no_tmux.count(typed) == 1  # reconnected: nothing to do
+
+
+def test_remote_control_is_never_typed_into_a_dialog(home: Path, monkeypatch, no_tmux) -> None:
+    a = _agent(home, "reviewer")
+    started = time.time() - 100
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "idle",
+            "startedAt": int(started * 1000)}
+    monkeypatch.setattr(ca, "live_session", lambda pid: live)
+    monkeypatch.setattr(ca, "waiting_prompt", lambda text: "Do you want to proceed?")
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, _rc("Remote Control disconnected", started + 10))
+    sup = ca.Supervisor(_cfg(home))
+    for _ in range(3):
+        sup._follow(a, ca.Pane(False, 1, ""))
+        clock[0] += ca.RC_CONFIRM_S
+    assert not any(c[:1] == ("send-keys",) for c in no_tmux)
+
+
+def test_unanswered_since_reads_the_queue_at_the_end(home: Path) -> None:
+    a = _agent(home, "reviewer")
+    now = time.time()
+    assert ca.unanswered_since(a.real, a.sid) is None
+    q = {"type": "queue-operation", "operation": "enqueue"}
+    _record(a, {**q, "timestamp": _iso(now - 2000)}, {"type": "user"},
+            {**q, "timestamp": _iso(now - 1000)}, {**q, "timestamp": _iso(now - 500)})
+    assert abs(ca.unanswered_since(a.real, a.sid) - (now - 1000)) < 2
+    _record(a, {"type": "queue-operation", "operation": "dequeue"})
+    assert ca.unanswered_since(a.real, a.sid) is None
+
+
+def test_one_alert_when_an_idle_agent_stops_reading(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    since = [None]
+    monkeypatch.setattr(ca, "unanswered_since", lambda real, sid: since[0])
+    sup._unanswered(agent, True)
+    since[0] = time.time() - ca.NOT_ANSWERING_S - 60
+    sup._unanswered(agent, False)  # busy: it reads its queue after the turn
+    sup._unanswered(agent, True)
+    sup._unanswered(agent, True)
+    since[0] = None
+    sup._unanswered(agent, True)
+    assert [e for e, *_ in alerts.sent] == ["not-answering", "answering"]
 
 
 def test_a_start_forgets_the_previous_processs_screen(home: Path, monkeypatch,
@@ -923,3 +1009,87 @@ def test_the_cpu_weight_is_read_and_probed(home: Path, monkeypatch: pytest.Monke
     assert ca.probe_memory_cap(cfg) is True
     assert "CPUWeight=25" in seen[0]
     assert "AGENTS_CPU_WEIGHT=25" in capsys.readouterr().out
+
+
+# --- auth ------------------------------------------------------------------------
+
+
+def _login(home: Path, uid: str, token: str) -> None:
+    """Write a live login into the two files Claude Code keeps it in."""
+    conf_p, cred_p = ca._live_files()
+    conf, cred = ca.read_json(conf_p), ca.read_json(cred_p)
+    conf["oauthAccount"] = {"accountUuid": uid, "emailAddress": f"{uid}@example.com"}
+    conf.setdefault("other", "kept")
+    cred["claudeAiOauth"] = {"accountUuid": uid, "refreshToken": token}
+    cred_p.parent.mkdir(parents=True, exist_ok=True)
+    conf_p.write_text(json.dumps(conf))
+    cred_p.write_text(json.dumps(cred))
+
+
+@pytest.fixture
+def auth_home(home: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    monkeypatch.setattr(ca, "other_claudes", lambda cfg: [])
+    return home
+
+
+def test_auth_rejects_bad_names(auth_home: Path) -> None:
+    with pytest.raises(SystemExit, match="account names"):
+        ca.cmd_auth(_cfg(auth_home), _args(name="../x"))
+
+
+def test_auth_switches_between_saved_accounts(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    a = _agent(auth_home, "reviewer")
+    _login(auth_home, "uuid-a", "tok-a")
+    assert ca.save_live("first") == "first"
+    _login(auth_home, "uuid-b", "tok-b")
+    assert ca.save_live("second") == "second"
+    _login(auth_home, "uuid-a", "tok-a2")  # Claude rotated a's refresh token
+    ca.cmd_auth(cfg, _args(name="second"))
+    assert "switched to second" in capsys.readouterr().out
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-b"
+    assert ca.read_json(ca.account_file("first"))["claudeAiOauth"]["refreshToken"] == "tok-a2"
+    assert ca.read_json(ca._live_files()[0])["other"] == "kept"
+    assert oct(ca.account_file("first").stat().st_mode & 0o777) == "0o600"
+    assert not next(x for x in ca.list_agents(cfg.root) if x.sid == a.sid).meta.get("stopped")  # resumed
+    ca.cmd_auth(cfg, _args(name=None))
+    out = capsys.readouterr().out
+    assert "in use: second" in out and "saved: first, second" in out
+
+
+def test_auth_logs_in_a_new_account_and_saves_it(auth_home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(auth_home, claude="claude")
+    _login(auth_home, "uuid-a", "tok-a")
+
+    def login(argv, **kw):
+        assert ca.live_account() is None  # logged out locally first
+        _login(auth_home, "uuid-c", "tok-c")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(ca.subprocess, "run", login)
+    ca.cmd_auth(cfg, _args(name="third"))
+    out = capsys.readouterr().out
+    assert "saved the account in use as account-uuida" in out
+    assert "logged in and saved as third" in out
+    assert ca.read_json(ca.account_file("third"))["claudeAiOauth"]["refreshToken"] == "tok-c"
+
+
+def test_a_failed_login_puts_the_previous_account_back(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, claude="claude")
+    _login(auth_home, "uuid-a", "tok-a")
+    monkeypatch.setattr(ca.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1))
+    with pytest.raises(SystemExit, match="login` failed"):
+        ca.cmd_auth(cfg, _args(name="third"))
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a"
+    assert not ca.account_file("third").exists()
+
+
+def test_auth_refuses_while_another_claude_runs(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home)
+    _login(auth_home, "uuid-a", "tok-a")
+    monkeypatch.setattr(ca, "other_claudes", lambda cfg: [4242])
+    with pytest.raises(SystemExit, match="4242"):
+        ca.cmd_auth(cfg, _args(name="second"))
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a"

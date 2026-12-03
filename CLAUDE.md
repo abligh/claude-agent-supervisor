@@ -7,7 +7,7 @@ the same conversation on every start. See README.md.
 
 ```
 claude-agents                  the program (run, list, attach, new, fork, rename, adopt,
-                               stop, start, restart, retire, revive)
+                               stop, start, restart, retire, revive, auth)
 claude-agents.service          systemd unit (runs `claude-agents run`)
 config.example.env             host-wide settings; AGENTS_* are ours, the rest
                                goes into each agent's environment
