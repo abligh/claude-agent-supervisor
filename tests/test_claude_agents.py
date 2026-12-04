@@ -1034,7 +1034,7 @@ def auth_home(home: Path, monkeypatch) -> Path:
     return home
 
 
-@pytest.mark.parametrize("bad", ["../x", ".x", "-x", "a/b", "a b", "", "x" * 65])
+@pytest.mark.parametrize("bad", ["../x", ".x", "-x", "a/b", "a b", "", "x" * 65, "x\n"])
 def test_auth_rejects_bad_names(auth_home: Path, bad: str) -> None:
     with pytest.raises(SystemExit, match="account names"):
         ca.cmd_auth(_cfg(auth_home), _args(name=bad))
