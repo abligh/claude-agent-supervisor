@@ -172,7 +172,11 @@ lets them resume. For a NAME not yet saved, it saves the live account, logs
 out locally, runs `claude auth login` for you to complete, and saves the
 result as NAME; if that fails, the previous account is put back, and if there
 was none the agents stay stopped rather than resume at a login prompt. It
-refuses while any other `claude` process of yours runs. A saved account is
+refuses while any other `claude` process of yours runs. NAME is best the
+login's email, in any case (`claude-agents auth you@example.com`); it may also
+be any name of a-z, 0-9, `.`, `_`, `+`, `@` and `-`, up to 64, not starting
+with `.` or `-`. A live login with no saved name is saved under its email. A
+saved account is
 `~/.claude/claude-agents-account-NAME.json`, mode 600, holding the two parts
 of the login that `~/.claude.json` and `~/.claude/.credentials.json` keep.
 Like them, it is plain JSON on disk: on a host whose home directory isn't

@@ -1034,9 +1034,23 @@ def auth_home(home: Path, monkeypatch) -> Path:
     return home
 
 
-def test_auth_rejects_bad_names(auth_home: Path) -> None:
+@pytest.mark.parametrize("bad", ["../x", ".x", "-x", "a/b", "a b", "", "x" * 65])
+def test_auth_rejects_bad_names(auth_home: Path, bad: str) -> None:
     with pytest.raises(SystemExit, match="account names"):
-        ca.cmd_auth(_cfg(auth_home), _args(name="../x"))
+        ca.cmd_auth(_cfg(auth_home), _args(name=bad))
+
+
+def test_auth_takes_a_login_email_in_any_case(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _login(auth_home, "uuid-a", "tok-a")
+    assert ca.save_live() == "uuid-a@example.com"
+    _login(auth_home, "uuid-b", "tok-b")
+    assert ca.save_live("someone@example.com") == "someone@example.com"
+    ca.cmd_auth(cfg, _args(name="Someone@Example.COM"))
+    assert "someone@example.com is already in use" in capsys.readouterr().out
+    ca.cmd_auth(cfg, _args(name="UUID-A@example.com"))
+    assert "switched to uuid-a@example.com" in capsys.readouterr().out
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a"
 
 
 def test_auth_switches_between_saved_accounts(auth_home: Path, capsys) -> None:
@@ -1071,7 +1085,7 @@ def test_auth_logs_in_a_new_account_and_saves_it(auth_home: Path, monkeypatch, c
     monkeypatch.setattr(ca.subprocess, "run", login)
     ca.cmd_auth(cfg, _args(name="third"))
     out = capsys.readouterr().out
-    assert "saved the account in use as account-uuida" in out
+    assert "saved the account in use as uuid-a@example.com" in out
     assert "logged in and saved as third" in out
     assert ca.read_json(ca.account_file("third"))["claudeAiOauth"]["refreshToken"] == "tok-c"
 
