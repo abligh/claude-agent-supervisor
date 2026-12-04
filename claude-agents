@@ -1376,7 +1376,9 @@ def cmd_adopt(cfg: Config, args) -> None:
 # writes NAME's two parts in, and lets the agents resume. No copies are made,
 # and nothing from these files is printed but account names.
 
-ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+# A name is one plain file name: a login email works as it is, while "/" and
+# a leading "." or "-" stay out, so it can't leave ~/.claude or hide there.
+ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9._+@-]{0,63}$")
 
 
 def account_file(name: str) -> Path:
@@ -1427,14 +1429,17 @@ def _uuid(parts: dict) -> str:
 
 def save_live(fallback: str | None = None) -> str | None:
     """Save the live account under the saved name with its account ID, else
-    ``fallback``, else "account-" and the ID's first 8 characters. Returns the
-    name, or None when not logged in."""
+    ``fallback``, else its login email (lowercased, if it is a valid name),
+    else "account-" and the ID's first 8 characters. Returns the name, or
+    None when not logged in."""
     live = live_account()
     if live is None:
         return None
     uid = _uuid(live)
     name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
-    name = name or fallback or "account-" + (re.sub(r"[^a-z0-9]", "", uid.lower())[:8] or "unknown")
+    email = str(live["oauthAccount"].get("emailAddress") or "").lower()
+    name = (name or fallback or (email if ACCOUNT_RE.fullmatch(email) else None)
+            or "account-" + (re.sub(r"[^a-z0-9]", "", uid.lower())[:8] or "unknown"))
     _write_600(account_file(name), live)
     return name
 
@@ -1475,9 +1480,10 @@ def cmd_auth(cfg: Config, args) -> None:
         print(f"in use: {cur or ('(not saved)' if live else '(not logged in)')}")
         print("saved: " + (", ".join(saved) or "(none)"))
         return
-    name = args.name
-    if not ACCOUNT_RE.match(name):
-        sys.exit(f"claude-agents: account names are a-z, 0-9 and -, up to 32: {name!r}")
+    name = args.name.lower()
+    if not ACCOUNT_RE.fullmatch(name):
+        sys.exit("claude-agents: account names are a login email or a-z, 0-9, ., _, +, @ and -, "
+                 f"up to 64, not starting with . or -: {args.name!r}")
     agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
     agents_ok, cleared, prev = True, False, None
     for a in agents:
