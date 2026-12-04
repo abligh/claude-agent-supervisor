@@ -183,6 +183,28 @@ Like them, it is plain JSON on disk: on a host whose home directory isn't
 on an encrypted volume, every saved account's refresh token sits there
 unencrypted. Encrypt the volume that holds `/home`.
 
+**Rotating accounts when one is nearly used up.** With `AGENTS_ACCOUNTS`
+(saved account names, in order), the supervisor reads the live account's
+usage every 5 minutes (`GET https://api.anthropic.com/api/oauth/usage`, with
+the live access token in the `Authorization` header only, through no proxy
+and following no redirect). When any usage window reaches `AGENTS_ROTATE_AT`
+percent (default 98), it switches every agent to the next saved account in
+the list, wrapping round, as `auth NAME` does: it stops them, saves the live
+login back under its name, writes the next one in, and they resume. It skips
+an account it rotated away from until that account's window resets (an hour
+if the read gave no reset time; kept in the state directory's
+`accounts.json`). It never logs in: only accounts already saved with `auth`
+are used, and a name not saved is skipped. Through `AGENTS_ALERT_CMD`, with
+`$ALERT_AGENT` empty, it says `rotated` (old and new names) on each switch.
+It says `rotate-none` once when no account is free (it then stays where it
+is), and `rotate-blocked` once when a `claude` process outside the
+supervisor runs, which it won't stop (it switches at a later read, once it
+can). It says `usage-unknown` once when reads have failed for an hour. A
+failed read never rotates, and is logged by its type only. Since alerts carry
+the names, a name that looks like a login email turns rotation off at start,
+with a log line that doesn't print it: save the accounts under plain names
+(`claude-agents auth work-1`). Unset: no reads, nothing changes.
+
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
 while it has a background task running makes Claude Code offer "move to
 background and exit". That forks the session under Claude Code's daemon, and

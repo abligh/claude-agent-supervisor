@@ -1107,3 +1107,220 @@ def test_auth_refuses_while_another_claude_runs(auth_home: Path, monkeypatch) ->
     with pytest.raises(SystemExit, match="4242"):
         ca.cmd_auth(cfg, _args(name="second"))
     assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a"
+
+
+# --- account rotation (#4) -----------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def rot(auth_home: Path, monkeypatch):
+    """Three saved accounts, a, b and c; a is live. Returns a maker of
+    (Rotation, alerts, clock, usage) where usage is the list read returns."""
+    for uid in ("c", "b", "a"):
+        _login(auth_home, f"uuid-{uid}", f"tok-{uid}")
+        ca.save_live(uid)
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    monkeypatch.setattr(ca, "pane", lambda sid: None)
+
+    def make(accounts=("a", "b", "c"), **kw):
+        cfg = _cfg(auth_home, alert_cmd="true", host="host1", accounts=list(accounts), **kw)
+        usage = {"windows": [(10.0, None)]}
+        clock = _Clock()
+        return ca.Rotation(cfg, read=lambda: usage["windows"], clock=clock), alerts, clock, usage
+    return make
+
+
+def _live_name() -> str:
+    return ca.live_account()["claudeAiOauth"]["accountUuid"].removeprefix("uuid-")
+
+
+def _tick(r, clock, agents=()) -> None:
+    clock.now += ca.USAGE_EVERY_S
+    r.check(list(agents))
+
+
+def test_it_rotates_at_the_threshold_and_not_below(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = [(97.9, None), (50.0, None)]
+    _tick(r, clock)
+    assert _live_name() == "a" and alerts.sent == []
+    usage["windows"] = [(98.0, clock.now + 7200), (50.0, None)]
+    _tick(r, clock)
+    assert _live_name() == "b"
+    assert alerts.sent == [("rotated", "host1: a reached 98%; agents switched to b")]
+
+
+def test_the_threshold_is_configurable(rot, tmp_path: Path) -> None:
+    (tmp_path / "c.env").write_text("AGENTS_ACCOUNTS=a, b\nAGENTS_ROTATE_AT=90\n")
+    cfg = ca.load_config(tmp_path / "c.env")
+    assert (cfg.accounts, cfg.rotate_at) == (["a", "b"], 90.0)
+    assert ca.load_config(tmp_path / "none.env").accounts == []
+
+
+def test_the_order_wraps_round(rot) -> None:
+    assert ca.next_account(["a", "b", "c"], "c", {}, {"a", "b", "c"}, 0.0) == "a"
+    assert ca.next_account(["a", "b", "c"], None, {}, {"a", "b", "c"}, 0.0) == "a"
+    assert ca.next_account(["a", "b", "c"], "b", {}, {"a", "c"}, 0.0) == "c"
+
+
+def test_a_used_up_account_is_skipped_until_its_reset(rot) -> None:
+    r, alerts, clock, usage = rot()
+    reset = clock.now + 10 * ca.USAGE_EVERY_S
+    usage["windows"] = [(99.0, reset)]
+    _tick(r, clock)                        # a -> b, a used up until reset
+    _tick(r, clock)                        # b -> c
+    assert _live_name() == "c"
+    _tick(r, clock)                        # c full; a's reset is still ahead
+    assert _live_name() == "c"
+    assert alerts.sent[-1][0] == "rotate-none"
+    clock.now = reset                      # a's reset passes (the tick adds a read)
+    _tick(r, clock)
+    assert _live_name() == "a"
+
+
+def test_with_none_left_it_stays_and_alerts_once(rot) -> None:
+    r, alerts, clock, usage = rot(accounts=("a",))
+    usage["windows"] = [(100.0, None)]
+    for _ in range(3):
+        _tick(r, clock)
+    assert _live_name() == "a"
+    assert [e for e, _ in alerts.sent] == ["rotate-none"]
+    assert "a is at 100%" in alerts.sent[0][1]
+
+
+def test_unknown_usage_never_rotates_and_alerts_once_after_an_hour(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = None
+    for _ in range(int(ca.UNKNOWN_ALERT_S // ca.USAGE_EVERY_S) + 3):
+        _tick(r, clock)
+    assert _live_name() == "a"
+    assert [e for e, _ in alerts.sent] == ["usage-unknown"]
+    usage["windows"] = [(5.0, None)]
+    _tick(r, clock)
+    usage["windows"] = None
+    _tick(r, clock)
+    assert len(alerts.sent) == 1
+
+
+def test_no_second_switch_until_the_next_read(rot, monkeypatch) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    r.check([])                             # same tick window: no read, no switch
+    r.check([])
+    assert _live_name() == "b"
+    assert [e for e, _ in alerts.sent] == ["rotated"]
+
+
+def test_another_claude_blocks_the_switch_and_alerts_once(rot, monkeypatch) -> None:
+    r, alerts, clock, usage = rot()
+    stopped = []
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: stopped.append(sids))
+    monkeypatch.setattr(ca, "other_claudes", lambda cfg: [4242])
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    _tick(r, clock)
+    assert _live_name() == "a" and stopped == []
+    assert [e for e, _ in alerts.sent] == ["rotate-blocked"]
+
+
+def test_the_agents_own_claudes_dont_block_it(rot, monkeypatch, auth_home: Path) -> None:
+    r, alerts, clock, usage = rot()
+    agent = ca.create(r.cfg, "Builder")
+    monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 777, ""))
+    claudes = [777]
+    monkeypatch.setattr(ca, "other_claudes", lambda cfg: list(claudes))
+    stopped = []
+
+    def stop(*sids, wait=20.0):
+        stopped.append(sids)
+        claudes.clear()
+    monkeypatch.setattr(ca, "stop", stop)
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock, [agent])
+    assert stopped == [(agent.sid,)] and _live_name() == "b"
+    # The account switched away from keeps its newest tokens.
+    assert ca.saved_accounts()["a"]["claudeAiOauth"]["refreshToken"] == "tok-a"
+
+
+def test_email_shaped_names_turn_rotation_off(rot, capsys) -> None:
+    r, alerts, clock, usage = rot(accounts=("a", "x@example.com"))
+    assert r.cfg.accounts == []
+    out = capsys.readouterr().out
+    assert "1 name(s)" in out and "example.com" not in out
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    assert _live_name() == "a"
+
+
+class _Opener:
+    def __init__(self, body=None, exc=None) -> None:
+        self.body, self.exc, self.requests = body, exc, []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        if self.exc:
+            raise self.exc
+        import io
+        return io.BytesIO(json.dumps(self.body).encode())
+
+
+def _with_access_token(token: str) -> None:
+    conf_p, cred_p = ca._live_files()
+    cred = ca.read_json(cred_p)
+    cred["claudeAiOauth"]["accessToken"] = token
+    cred_p.write_text(json.dumps(cred))
+
+
+def test_the_read_sends_the_token_in_a_header_only(auth_home: Path) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    op = _Opener({"five_hour": {"utilization": 42.0, "resets_at": "2026-12-04T20:00:00Z"},
+                  "seven_day": {"utilization": 7, "resets_at": None}, "other": None})
+    got = ca.read_usage(op)
+    assert got == [(42.0, ca._epoch("2026-12-04T20:00:00Z")), (7.0, None)]
+    req = op.requests[0]
+    assert req.full_url == ca.USAGE_URL and "secret-access" not in req.full_url
+    assert req.get_header("Authorization") == "Bearer secret-access"
+    assert req.get_header("Anthropic-beta") == "oauth-2025-04-20"
+
+
+def test_a_failed_read_logs_its_type_only(auth_home: Path, capsys) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    assert ca.read_usage(_Opener(exc=OSError("refused for secret-access body"))) is None
+    out = capsys.readouterr().out
+    assert "OSError" in out and "secret" not in out and "body" not in out
+    assert ca.read_usage(_Opener({"nothing": 1})) is None
+
+
+def test_the_opener_follows_no_redirect_and_no_proxy(monkeypatch) -> None:
+    monkeypatch.setenv("https_proxy", "http://proxy.invalid:1")
+    op = ca._usage_opener()
+    kinds = {type(h).__name__: h for h in op.handlers}
+    assert "_NoRedirect" in kinds and "HTTPRedirectHandler" not in kinds
+    # The empty ProxyHandler keeps build_opener's default (which reads
+    # https_proxy) out, and adds none of its own.
+    assert "ProxyHandler" not in kinds
+    assert kinds["_NoRedirect"].redirect_request() is None
+
+
+def test_the_token_is_never_in_an_alert_or_log(rot, capsys) -> None:
+    r, alerts, clock, usage = rot()
+    _with_access_token("secret-access")
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    usage["windows"] = None
+    for _ in range(20):
+        _tick(r, clock)
+    said = capsys.readouterr().out + "".join(t for _, t in alerts.sent)
+    assert "secret" not in said and "tok-" not in said
