@@ -210,10 +210,17 @@ An agent found at the dialog outside a switch is stopped and reported
 minutes). It reads each agent's screen; inside its own switch it answers
 the account dialog with "don't ask again" and confirms it (then restarts
 the agent once, since remote control doesn't start while the dialog is up),
-and discards an unsent feedback draft (Esc: nothing is sent). An account
-dialog without "don't ask again" means going on needs a copy of the session
-under a new ID (see `adopt --replace`), so that agent is stopped and left
-for a person. Each agent that comes back at work with "/remote-control is
+and discards an unsent feedback draft (Esc: nothing is sent). Where the
+account dialog has no "don't ask again" (the account the session started
+under isn't known to this one), it chooses "Copy to <account> and
+continue", found by its words, not its place in the list, and confirms it if
+asked. The copy is a new session with a new ID, so once its conversation is
+filed `auth` moves the agent onto it: same name, same directory, every field
+of its record but the ID, plus `copied_from`. The old record goes to
+`.retired` (nothing is deleted), and the supervisor resumes the copy, which
+also starts remote control. The agent's line in the report says it carries
+on as a copy, and so under a new XMPP address. A dialog with neither choice
+stops the agent and leaves it for a person. Each agent that comes back at work with "/remote-control is
 active" is sent a short message saying it was restarted. It then prints one
 line per agent (name, session ID, remote control, state) and exits 1 if any
 didn't come back.

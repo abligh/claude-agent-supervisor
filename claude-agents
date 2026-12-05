@@ -1728,6 +1728,7 @@ def _auth(cfg: Config, args) -> list | None:
 ACCOUNT_DIALOG = "This session belongs to another account"
 DONT_ASK = re.compile(r"^\W*(\d)\.\s.*don.t ask again", re.IGNORECASE)
 CONTINUE = re.compile(r"^\W*(\d)\.\s+Continue\b", re.IGNORECASE)
+COPY = re.compile(r"^\W*(\d)\.\s+Copy to\b.*\band continue\b", re.IGNORECASE)
 GO_BACK = re.compile(r"^\W*\d\.\s+Go Back\b", re.IGNORECASE)
 FEEDBACK_DRAFT = re.compile(r"^\s*You have \d+ unsent feedback drafts?\b.*Esc to discard",
                             re.IGNORECASE)
@@ -1798,30 +1799,53 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
     control or ``wait`` runs out: answer the account dialog with "don't ask
     again" (only here, inside the switch), confirm it, discard an unsent
     feedback draft (nothing is sent), restart once an agent that answered so
-    remote control starts, and wake each agent that came back. One without
-    "don't ask again" is stopped and left for a person: carrying on needs a
-    copy of the session, under a new ID. Returns (one line per agent, all
-    back)."""
-    st = {a.sid: {"tries": 0, "restarted": False, "done": None} for a in agents}
+    remote control starts, and wake each agent that came back. Where the
+    dialog has no "don't ask again", choose "Copy to ... and continue": the
+    copy is a new session, with a new ID, so the agent's record is moved to
+    it (`take_copy`) and the supervisor resumes the copy. Without either
+    choice, the agent is stopped and left for a person. Returns (one line
+    per agent, all back)."""
+    agents = list(agents)
+    st = {a.sid: {"tries": 0, "restarted": False, "done": None, "before": None,
+                  "copied": None} for a in agents}
     end = clock() + wait
     while clock() < end and any(v["done"] is None for v in st.values()):
-        for a in agents:
+        for i, a in enumerate(agents):
             v = st[a.sid]
             p = pane(a.sid)
             if v["done"] is not None or not p or p.dead:
                 continue  # done, or the supervisor is (re)starting it
             text = screen(a.sid) or ""
+            if v["before"] is not None and dialog_block(text) is None:
+                if (new := _copied_session(a, v["before"])) is not None:
+                    try:
+                        b = take_copy(a, new)
+                    except (OSError, RuntimeError) as exc:
+                        v["done"] = f"stopped: moving it to its copy {new} failed ({exc})"
+                        continue
+                    log(f"{a.name}: carries on as its copy {new} (was {a.sid})")
+                    v.update(before=None, copied=a.sid, restarted=True)
+                    agents[i] = b
+                    st[b.sid] = v
+                    continue
             if (block := account_dialog(text)) is not None:
                 digit = _option(block, DONT_ASK)
+                copy = None if digit else _option(block, COPY)
                 if digit and v["tries"] < TRIES:
                     v["tries"] += 1
                     _keys(a.sid, digit)
                     log(f"{a.name}: answered the account dialog with \"don't ask again\"")
-                elif not digit:
+                elif copy and v["tries"] < TRIES:
+                    v["tries"] += 1
+                    if v["before"] is None:
+                        v["before"] = _sessions(a.real)
+                    _keys(a.sid, copy)
+                    log(f"{a.name}: answered the account dialog with \"copy and continue\"")
+                elif not digit and not copy:
                     a.update(stopped=True)
                     stop(a.sid)
-                    v["done"] = ("stopped: Claude Code's account dialog offers no \"don't ask "
-                                 "again\" (going on needs a copy of the session, a person's call)")
+                    v["done"] = ("stopped: Claude Code's account dialog offers neither \"don't "
+                                 "ask again\" nor a copy (a person's call)")
                 continue
             if (block := confirm_dialog(text)) and v["tries"] and v["tries"] < TRIES:
                 v["tries"] += 1
@@ -1834,6 +1858,8 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
                 continue
             if waiting_prompt(text):
                 continue
+            if v["before"] is not None:
+                continue  # copying: wait for the copy's conversation
             if v["tries"] and not v["restarted"]:
                 # Remote control doesn't start while the dialog is up.
                 v["restarted"] = True
@@ -1856,8 +1882,55 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
             text = screen(a.sid) if p and not p.dead else None
             what = ("not running" if text is None else
                     f"stuck at: {waiting_prompt(text) or 'a screen with no remote control'}")
+        if v["copied"]:
+            what += (f"; carries on as a copy of {v['copied']}, under a new session ID "
+                     "and so a new XMPP address")
         lines.append(f"{a.name} ({a.sid}): remote control {rc}; {what}")
     return lines, ok
+
+
+def _sessions(real: Path) -> set[str]:
+    """The conversations Claude Code has filed for the directory ``real``."""
+    return {f.stem for f in project_dir(real).glob("*.jsonl")}
+
+
+def _copied_session(a: Agent, before: set[str]) -> str | None:
+    """The session a copy made: the newest conversation for the agent's
+    directory that wasn't there when the copy was chosen."""
+    new = _sessions(a.real) - before - {a.sid}
+    if not new:
+        return None
+    d = project_dir(a.real)
+    return max(new, key=lambda s: (d / f"{s}.jsonl").stat().st_mtime)
+
+
+def take_copy(a: Agent, new: str) -> Agent:
+    """Move agent ``a`` onto ``new``, the copy of its session that Claude
+    Code made on the account dialog: the same name, directory and every
+    field of its record but the ID, recording ``copied_from``. The old
+    record goes to .retired (its directory is the copy's now; nothing is
+    deleted, its conversation included), and the supervisor
+    resumes the copy. The conversation is in place before the record
+    appears, as in ``adopt``."""
+    if not SID_RE.match(new):
+        raise RuntimeError(f"{new!r} is not a session ID")
+    a.update(stopped=True)
+    stop(a.sid)
+    b = Agent(new, a.root, {k: v for k, v in read_json(a.json_path).items()
+                            if k != "stopped"})
+    b.meta["copied_from"] = a.sid
+    old_wt, real = a.worktree, a.real
+    if old_wt.is_symlink():
+        b.worktree.symlink_to(os.readlink(old_wt))
+        old_wt.unlink()
+    else:
+        _copy_conversation(new, real, b.worktree)
+        _relocate(old_wt, b.worktree)
+    b.save()
+    retired = a.root / ".retired"
+    retired.mkdir(exist_ok=True)
+    a.json_path.rename(retired / a.json_path.name)
+    return b
 
 
 def _move_all(cfg: Config, name: str) -> None:

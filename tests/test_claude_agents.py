@@ -1342,12 +1342,106 @@ def test_settle_answers_the_dialog_restarts_once_and_wakes(home: Path, monkeypat
 def test_settle_stops_one_without_dont_ask_again(home: Path, monkeypatch) -> None:
     cfg = _cfg(home)
     a = ca.create(cfg, "Builder")
-    no_option = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "")
-    panes = _Panes(monkeypatch, {a.sid: [no_option]})
+    neither = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "") \
+        .replace("   3. Copy to new@example.com and continue\n", "")
+    panes = _Panes(monkeypatch, {a.sid: [neither]})
     lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
     assert not ok and panes.keys == []
     assert ca.read_json(a.json_path)["stopped"] is True
-    assert "offers no \"don't ask again\"" in lines[0]
+    assert "offers neither \"don't ask again\" nor a copy" in lines[0]
+
+
+NO_DONT_ASK = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "")
+
+
+def _copying(monkeypatch, panes: _Panes, a, new: str, key: str = "3") -> None:
+    """Pressing the copy choice files the copy's conversation, as Claude Code does."""
+    def keys(sid, *k, literal=False):
+        panes.keys.append((sid, k))
+        if sid == a.sid and k == (key,):
+            _conversation(a.real, new)
+    monkeypatch.setattr(ca, "_keys", keys)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_settle_copies_a_session_the_dialog_offers_no_dont_ask_for(
+        home: Path, monkeypatch, linked: bool) -> None:
+    cfg = _cfg(home)
+    elsewhere = home / "work"
+    elsewhere.mkdir()
+    a = ca.create(cfg, "Builder", dir=str(elsewhere) if linked else None,
+                  model="claude-opus-5-5", env={"XMPP_AUTO_JOIN": ""}, account="acct-new")
+    _conversation(a.real, a.sid, age=60)
+    (a.real / "notes.txt").write_text("work in progress\n")
+    new = str(uuid.uuid4())
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, "> \n"], new: ["> \n", BACK]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert panes.keys[0] == (a.sid, ("3",))
+    assert panes.stopped == [a.sid]                   # the copy, stopped to resume as itself
+    b = ca.Agent(new, cfg.root, ca.read_json(cfg.root / f"{new}.json"))
+    assert b.meta == {"name": "Builder", "model": "claude-opus-5-5",
+                      "env": {"XMPP_AUTO_JOIN": ""}, "account": "acct-new",
+                      "copied_from": a.sid}
+    assert (b.real / "notes.txt").read_text() == "work in progress\n"
+    assert ca.has_transcript(b.real, new)
+    assert not a.json_path.exists() and (cfg.root / ".retired" / f"{a.sid}.json").exists()
+    assert [x.sid for x in ca.list_agents(cfg.root)] == [new]
+    assert panes.keys[-1] == (new, ("Enter",)) and panes.keys[-2][1] == (ca.WAKE,)
+    assert lines == [f"Builder ({new}): remote control yes; back at work, woken; carries on "
+                     f"as a copy of {a.sid}, under a new session ID and so a new XMPP address"]
+
+
+def test_settle_confirms_a_copy_then_takes_it(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    new = str(uuid.uuid4())
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, CONFIRM, "> \n"], new: [BACK]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok and [k for _, k in panes.keys][:2] == [("3",), ("2",)]
+    assert (cfg.root / f"{new}.json").exists()
+
+
+def test_settle_waits_for_the_copy_while_a_dialog_is_up(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    new = str(uuid.uuid4())
+    # The copy's file is there, but the pane still shows a dialog: not taken yet.
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK,
+                                         CONFIRM.replace("2. Continue", "2. Keep going")]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], wait=30, clock=panes.clock, sleep=panes.sleep)
+    assert not ok and not (cfg.root / f"{new}.json").exists() and a.json_path.exists()
+
+
+def test_settle_reports_a_copy_that_never_appears(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, "> \n"]})
+    lines, ok = ca.settle([a], wait=30, clock=panes.clock, sleep=panes.sleep)
+    assert not ok and panes.stopped == [] and a.json_path.exists()
+    assert [k for _, k in panes.keys] == [("3",)]
+
+
+def test_dont_ask_again_is_preferred_to_a_copy(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [DIALOG, CONFIRM, "> \n", BACK]})
+    ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert panes.keys[0] == (a.sid, ("4",))
+
+
+def test_the_copy_choice_is_found_by_its_words_not_its_place() -> None:
+    moved = (" This session belongs to another account\n"
+             " ❯ 1. Copy to new@example.com and continue\n   2. Exit Claude Code\n"
+             " Esc to cancel\n")
+    assert ca._option(ca.account_dialog(moved), ca.COPY) == "1"
+    assert ca._option(ca.account_dialog(DIALOG), ca.COPY) == "3"
 
 
 def test_settle_discards_a_feedback_draft(home: Path, monkeypatch) -> None:
