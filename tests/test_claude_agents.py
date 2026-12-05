@@ -1031,6 +1031,8 @@ def auth_home(home: Path, monkeypatch) -> Path:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
     monkeypatch.setattr(ca, "other_claudes", lambda cfg: [])
+    # No tmux here: the check after a switch has its own tests.
+    monkeypatch.setattr(ca, "settle", lambda agents: ([], True))
     return home
 
 
@@ -1109,6 +1111,263 @@ def test_auth_refuses_while_another_claude_runs(auth_home: Path, monkeypatch) ->
     assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a"
 
 
+# --- account switches: the supervisor's record, approved moves, the check (#7) -------
+
+
+def _saved(home: Path, name: str, uid: str, org: str = "org-1") -> dict:
+    _login(home, uid, f"tok-{name}")
+    conf_p = ca._live_files()[0]
+    conf = ca.read_json(conf_p)
+    conf["oauthAccount"]["organizationUuid"] = org
+    conf_p.write_text(json.dumps(conf))
+    assert ca.save_live(name) == name
+    return ca.saved_accounts()[name]
+
+
+def test_a_switch_approves_its_own_move_and_records_it(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b", "org-b")
+    _saved(auth_home, "first", "uuid-a", "org-a")
+    a = _agent(auth_home, "reviewer")
+    a.update(account="uuid-a")
+    ca.cmd_auth(cfg, _args(name="second"))
+    moves = ca.read_json(ca._live_files()[0])[ca.MOVES_KEY]
+    assert moves == {"login:uuid-a:org-a>login:uuid-b:org-b": True}
+    assert ca.read_json(a.json_path)["account"] == "uuid-b"
+    assert "reviewer: moved from account first to second" in capsys.readouterr().out
+
+
+def test_an_agent_last_run_under_an_unsaved_account_isnt_moved(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    a = _agent(auth_home, "reviewer")
+    a.update(account="uuid-gone")
+    ca.cmd_auth(cfg, _args(name="second"))
+    assert ca.read_json(a.json_path)["account"] == "uuid-gone"
+    assert ca.MOVES_KEY not in ca.read_json(ca._live_files()[0])
+    assert "not moved" in capsys.readouterr().err
+
+
+def test_the_supervisor_holds_an_agent_whose_account_moved(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")          # live
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    sup = ca.Supervisor(cfg)
+    assert sup._account_ok(a, "uuid-a")            # first start records it
+    assert ca.read_json(a.json_path)["account"] == "uuid-a"
+    assert not sup._account_ok(a, "uuid-b")
+    assert not sup._account_ok(a, "uuid-b")
+    assert alerts.sent == [("account-moved", "reviewer on host1 last ran under first, and "
+                            "the live account is second; held until `claude-agents auth` "
+                            "moves it")]
+    assert sup._account_ok(a, "uuid-a")
+
+
+def test_alerts_never_carry_an_email_shaped_name(auth_home: Path) -> None:
+    _saved(auth_home, "me@example.com", "uuid-m")
+    assert ca.account_name("uuid-m") == "a saved account"
+    assert ca.account_name("uuid-x") == "an unsaved account"
+
+
+def test_the_dialog_outside_a_switch_stops_the_agent(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    monkeypatch.setattr(ca, "screen", lambda sid: "This session belongs to another account\n")
+    sup = ca.Supervisor(cfg)
+    assert sup._account_dialog(a)
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert alerts.sent[0][0] == "account-dialog"
+    # Inside a switch it is auth's to answer.
+    a.update(stopped=None)
+    ca.mark_switching(True)
+    assert not sup._account_dialog(a)
+    ca.mark_switching(False)
+
+
+def test_delete_removes_the_saved_login_and_its_moves(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    b = _saved(auth_home, "second", "uuid-b", "org-b")
+    a = _saved(auth_home, "first", "uuid-a", "org-a")
+    ca.approve_move(b, a)
+    ca.approve_move(a, b)
+    ca.cmd_auth(cfg, _args(name="second", action="delete"))
+    assert "second" not in ca.saved_accounts()
+    assert ca.read_json(ca._live_files()[0])[ca.MOVES_KEY] == {}
+    assert "deleted second and 2 approved account move(s)" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="in use"):
+        ca.cmd_auth(cfg, _args(name="first", action="delete"))
+    with pytest.raises(SystemExit, match="no saved account"):
+        ca.cmd_auth(cfg, _args(name="nobody", action="delete"))
+
+
+def test_delete_leaves_claude_json_alone_while_claude_runs(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home)
+    b = _saved(auth_home, "second", "uuid-b")
+    a = _saved(auth_home, "first", "uuid-a")
+    ca.approve_move(b, a)
+    monkeypatch.setattr(ca, "other_claudes", lambda cfg: [4242])
+    ca.cmd_auth(cfg, _args(name="second", action="delete"))
+    assert "second" not in ca.saved_accounts()
+    assert len(ca.read_json(ca._live_files()[0])[ca.MOVES_KEY]) == 1
+
+
+def test_force_logs_in_afresh_as_a_saved_account(auth_home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+
+    def login(args, **kw):
+        _login(auth_home, "uuid-b", "tok-b-fresh")
+        return subprocess.CompletedProcess(args, 0)
+    monkeypatch.setattr(ca.subprocess, "run", login)
+    ca.cmd_auth(cfg, _args(name="second", action="force"))
+    assert ca.read_json(ca.account_file("second"))["claudeAiOauth"]["refreshToken"] == "tok-b-fresh"
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-b-fresh"
+
+
+def test_force_on_the_account_in_use_takes_the_same_login(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "first", "uuid-a")
+
+    def login(args, **kw):
+        _login(auth_home, "uuid-a", "tok-a-fresh")
+        return subprocess.CompletedProcess(args, 0)
+    monkeypatch.setattr(ca.subprocess, "run", login)
+    ca.cmd_auth(cfg, _args(name="first", action="force"))
+    assert ca.read_json(ca.account_file("first"))["claudeAiOauth"]["refreshToken"] == "tok-a-fresh"
+
+
+class _Panes:
+    """Fake panes for settle: each agent's screens in turn, then the last."""
+
+    def __init__(self, monkeypatch, screens: dict) -> None:
+        self.screens = {k: list(v) for k, v in screens.items()}
+        self.keys: list = []
+        self.stopped: list = []
+        monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 1, ""))
+        monkeypatch.setattr(ca, "screen", self.screen)
+        monkeypatch.setattr(ca, "history", self.screen)
+        monkeypatch.setattr(ca, "_keys", lambda sid, *k, literal=False: self.keys.append((sid, k)))
+        monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: self.stopped.extend(sids))
+        self.t = 0.0
+
+    def screen(self, sid, *a):
+        s = self.screens[sid]
+        return s.pop(0) if len(s) > 1 else s[0]
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, n):
+        self.t += n
+
+
+DIALOG = """
+ This session belongs to another account
+ Started as old@example.com, logged in as new@example.com
+ ❯ 1. Exit Claude Code
+   2. Change login
+   3. Copy to new@example.com and continue
+   4. Continue, and don’t ask again for old → new
+ Esc to cancel
+"""
+CONFIRM = """
+ Continue under the new account?
+ ❯ 1. Go Back
+   2. Continue
+ Esc to cancel
+"""
+BACK = "> \n /remote-control is active\n"
+
+
+def test_settle_answers_the_dialog_restarts_once_and_wakes(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [DIALOG, CONFIRM, "> \n", BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok
+    assert [k for _, k in panes.keys][:2] == [("4",), ("2",)]
+    assert panes.stopped == [a.sid]                    # once, for remote control
+    assert panes.keys[-1] == (a.sid, ("Enter",)) and panes.keys[-2][1] == (ca.WAKE,)
+    assert lines == [f"Builder ({a.sid}): remote control yes; back at work, woken"]
+
+
+def test_settle_stops_one_without_dont_ask_again(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    no_option = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "")
+    panes = _Panes(monkeypatch, {a.sid: [no_option]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert not ok and panes.keys == []
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert "offers no \"don't ask again\"" in lines[0]
+
+
+def test_settle_discards_a_feedback_draft(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    draft = "You have 1 unsent feedback draft — Enter to review & send · Esc to discard and exit"
+    panes = _Panes(monkeypatch, {a.sid: [draft, BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok and panes.keys[0] == (a.sid, ("Escape",))
+
+
+def test_settle_reports_what_it_cant_clear_and_gives_up_in_time(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a, b = ca.create(cfg, "Builder"), ca.create(cfg, "Reviewer")
+    login = " Select login method:\n ❯ 1. Claude account\n   2. Console\n Esc to cancel\n"
+    panes = _Panes(monkeypatch, {a.sid: [login], b.sid: [BACK]})
+    lines, ok = ca.settle([a, b], wait=30, clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert lines[0].startswith(f"Builder ({a.sid}): remote control no; stuck at: Select login")
+    assert lines[1].endswith("back at work, woken")
+    # The dialog is pressed at most TRIES times, never looping.
+    stuck = _Panes(monkeypatch, {a.sid: [DIALOG]})
+    ca.settle([a], wait=60, clock=stuck.clock, sleep=stuck.sleep)
+    assert len(stuck.keys) == ca.TRIES
+
+
+def test_auth_reports_and_exits_1_when_one_doesnt_come_back(auth_home: Path, monkeypatch,
+                                                            capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    _agent(auth_home, "reviewer")
+    monkeypatch.setattr(ca, "settle", lambda agents: (["reviewer (x): stuck at: y"], False))
+    with pytest.raises(SystemExit, match="not every agent came back"):
+        ca.cmd_auth(cfg, _args(name="second"))
+    assert "reviewer (x): stuck at: y" in capsys.readouterr().out
+    assert ca.switching_since() is None
+
+
+def test_adopt_replace_keeps_model_and_env_and_retires_the_old(home: Path, monkeypatch,
+                                                              tmp_path: Path) -> None:
+    cfg = _cfg(home)
+    work = tmp_path / "work"
+    work.mkdir()
+    old = ca.Agent(str(uuid.uuid4()), cfg.root, {"name": "Builder", "model": "opus",
+                                                 "env": {"XMPP_AUTO_JOIN": ""}})
+    old.worktree.symlink_to(work)
+    old.save()
+    copy = str(uuid.uuid4())
+    _conversation(work, copy)
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    with pytest.raises(SystemExit, match="--replace"):
+        ca.cmd_adopt(cfg, _args(session=None, dir=str(work), name="Builder", move=False,
+                                dry_run=False, grace=0, wait=0, replace=False))
+    ca.cmd_adopt(cfg, _args(session=None, dir=str(work), name="Builder", move=False,
+                            dry_run=False, grace=0, wait=0, replace=True))
+    agents = ca.list_agents(cfg.root)
+    assert [(x.sid, x.meta.get("model"), x.meta.get("env")) for x in agents] == [
+        (copy, "opus", {"XMPP_AUTO_JOIN": ""})]
+    assert (cfg.root / ".retired" / f"{old.sid}.json").exists()
+
 # --- account rotation (#4) -----------------------------------------------------------
 
 
@@ -1135,8 +1394,26 @@ def rot(auth_home: Path, monkeypatch):
         cfg = _cfg(auth_home, alert_cmd="true", host="host1", accounts=list(accounts), **kw)
         usage = {"windows": [(10.0, None)]}
         clock = _Clock()
-        return ca.Rotation(cfg, read=lambda: usage["windows"], clock=clock), alerts, clock, usage
+        return (ca.Rotation(cfg, read=lambda: usage["windows"], clock=clock,
+                            run_auth=_FakeAuth(auth_home)), alerts, clock, usage)
     return make
+
+
+class _FakeAuth:
+    """`claude-agents auth NAME` as a child, done at once: switches the
+    live account as auth would, then reports `rc`."""
+
+    def __init__(self, home: Path, rc: int = 0, report: str = "") -> None:
+        self.home, self.rc, self.report, self.ran = home, rc, report, []
+
+    def __call__(self, name: str):
+        import io
+        self.ran.append(name)
+        ca.save_live()
+        ca.put_live(ca.saved_accounts()[name])
+        done = argparse.Namespace(poll=lambda: self.rc,
+                                  stdout=io.StringIO(f"after the switch:\n{self.report}"))
+        return done
 
 
 def _live_name() -> str:
@@ -1155,8 +1432,34 @@ def test_it_rotates_at_the_threshold_and_not_below(rot) -> None:
     assert _live_name() == "a" and alerts.sent == []
     usage["windows"] = [(98.0, clock.now + 7200), (50.0, None)]
     _tick(r, clock)
-    assert _live_name() == "b"
-    assert alerts.sent == [("rotated", "host1: a reached 98%; agents switched to b")]
+    assert _live_name() == "b" and r.run_auth.ran == ["b"]
+    usage["windows"] = [(10.0, None)]
+    _tick(r, clock)                       # the switch's result is read
+    assert alerts.sent == [("rotated", "host1: a reached 98%; agents switched to b\n")]
+
+
+def test_a_switch_that_ends_badly_alerts_with_its_report(rot) -> None:
+    r, alerts, clock, usage = rot()
+    r.run_auth.rc, r.run_auth.report = 1, "  Builder (x): remote control no; stuck at: Log in"
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    usage["windows"] = [(10.0, None)]
+    _tick(r, clock)
+    event, text = alerts.sent[0]
+    assert event == "rotate-incomplete" and "exit 1" in text
+    assert "Builder (x): remote control no; stuck at: Log in" in text
+
+
+def test_no_read_and_no_switch_while_one_runs(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    r.child = argparse.Namespace(poll=lambda: None, stdout=None)   # still switching
+    reads = []
+    r.read = lambda: reads.append(1) or [(99.0, None)]
+    for _ in range(3):
+        _tick(r, clock)
+    assert reads == [] and r.run_auth.ran == ["b"]
 
 
 def test_the_threshold_is_configurable(rot, tmp_path: Path) -> None:
@@ -1247,7 +1550,8 @@ def test_the_agents_own_claudes_dont_block_it(rot, monkeypatch, auth_home: Path)
     monkeypatch.setattr(ca, "stop", stop)
     usage["windows"] = [(99.0, None)]
     _tick(r, clock, [agent])
-    assert stopped == [(agent.sid,)] and _live_name() == "b"
+    # Not blocked: `auth b` runs (and stops the agents itself).
+    assert r.run_auth.ran == ["b"] and _live_name() == "b"
     # The account switched away from keeps its newest tokens.
     assert ca.saved_accounts()["a"]["claudeAiOauth"]["refreshToken"] == "tok-a"
 

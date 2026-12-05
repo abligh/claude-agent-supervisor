@@ -35,10 +35,12 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
     claude-agents stop AGENT / start AGENT  pause an agent / let it run again
     claude-agents retire AGENT              stop it and move it to AGENTS_ROOT/.retired
     claude-agents revive AGENT              move it back; it resumes its conversation
-    claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move]
+    claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--replace]
                                             take over a session running elsewhere
-    claude-agents auth [NAME]               the Claude account in use; switch to NAME,
-                                            or log in by hand and save it as NAME
+    claude-agents auth [NAME [force|delete]]
+                                            the Claude account in use; switch to NAME,
+                                            or log in by hand and save it as NAME;
+                                            then check every agent comes back
 
 With AGENTS_ACCOUNTS, the supervisor also rotates every agent to the next
 saved account when the live one's usage nears its limit (see README.md).
@@ -805,6 +807,7 @@ class Supervisor:
         self.rc_typed: dict[str, float] = {}
         self.rc_seen: dict[str, float] = {}  # first check that read Remote Control as down
         self.not_answering: set[str] = set()  # agents alerted as not answering
+        self.account_held: set[str] = set()  # agents held for a moved account
         self.stopping = False
         self.rotation = Rotation(cfg)
 
@@ -822,6 +825,7 @@ class Supervisor:
             log(f"{', '.join(sorted(gone))}: no longer an agent; stopping")
             stop(*gone)
         now = time.monotonic()
+        account = live_uuid()
         for sid in list(self.waiting):
             if sid not in agents:
                 self.waiting.pop(sid)
@@ -839,6 +843,8 @@ class Supervisor:
                     stop(sid)
                 continue
             if p and not p.dead:
+                if self._account_dialog(agent):
+                    continue
                 self._follow(agent, p)
                 continue
             if p and p.dead and sid in self.started_at:
@@ -849,12 +855,52 @@ class Supervisor:
                 log(f"{agent.name}: exited ({p.status}); restarting in {delay:.0f}s")
             if now < self.not_before.get(sid, 0):
                 continue
+            if not self._account_ok(agent, account):
+                continue
             try:
                 start(agent, self.cfg)
                 self.started_at[sid] = now
             except (RuntimeError, OSError) as exc:
                 log(f"{agent.name}: could not start: {exc}")
                 self.not_before[sid] = now + 60
+
+    def _account_ok(self, agent: Agent, account: str | None) -> bool:
+        """Whether the agent may start under the live account. Each agent
+        records the account it last started under; one that differs is
+        held, with one alert, until `auth` moves it (that is the only
+        place an agent moves between accounts). Claude Code asks too, but
+        its "don't ask again" is kept per host, so the guard is ours."""
+        recorded = agent.meta.get("account")
+        if not account or recorded == account:
+            self.account_held.discard(agent.sid)
+            return True
+        if recorded is None:
+            agent.update(account=account)
+            return True
+        if agent.sid not in self.account_held:
+            self.account_held.add(agent.sid)
+            was, now = account_name(recorded), account_name(account)
+            log(f"{agent.name}: last ran under {was}, the live account is {now}; "
+                "not started (`claude-agents auth NAME` moves it)")
+            if self.cfg.alert_cmd:
+                send_alert(self.cfg, agent, "account-moved",
+                           f"{agent.name} on {self.cfg.host} last ran under {was}, and the "
+                           f"live account is {now}; held until `claude-agents auth` moves it")
+        return False
+
+    def _account_dialog(self, agent: Agent) -> bool:
+        """Claude Code's "belongs to another account" dialog outside `auth`'s
+        switch: stop the agent and alert, never answer it. True if stopped."""
+        if switching_since() is not None or ACCOUNT_DIALOG not in (screen(agent.sid) or ""):
+            return False
+        agent.update(stopped=True)
+        stop(agent.sid)
+        log(f"{agent.name}: at Claude Code's account dialog outside a switch; stopped")
+        if self.cfg.alert_cmd:
+            send_alert(self.cfg, agent, "account-dialog",
+                       f"{agent.name} on {self.cfg.host} met Claude Code's \"belongs to another "
+                       "account\" dialog outside `claude-agents auth`; stopped, not answered")
+        return True
 
     def _unanswered(self, agent: Agent, live: bool) -> None:
         """Alert once when a message has sat unread in an idle agent's queue
@@ -1267,7 +1313,10 @@ def cmd_restart(cfg: Config, args) -> None:
 def cmd_retire(cfg: Config, args) -> None:
     """Stop the agent and move its entries aside. Nothing is deleted: its files
     and conversation stay, and ``revive`` brings it back where it was."""
-    a = resolve(cfg, args.agent)
+    retire(cfg, resolve(cfg, args.agent))
+
+
+def retire(cfg: Config, a: Agent) -> None:
     retired = cfg.root / ".retired"
     retired.mkdir(exist_ok=True)
     a.update(stopped=True)
@@ -1325,12 +1374,21 @@ def cmd_adopt(cfg: Config, args) -> None:
         name = next((s.get("name") for s in live if s.get("name")), None) or real.name
     if not NAME_RE.match(name):
         sys.exit(f"claude-agents: {name!r} is not a usable name; pass --name")
-    if any(a.name.casefold() == name.casefold() for a in list_agents(cfg.root)):
-        sys.exit(f"claude-agents: there is already an agent called {name!r}; pass --name")
+    replacing = next((a for a in list_agents(cfg.root)
+                      if a.name.casefold() == name.casefold()), None)
+    if replacing and not getattr(args, "replace", False):
+        sys.exit(f"claude-agents: there is already an agent called {name!r}; pass --name, "
+                 "or --replace to take its place")
     if args.move and (problem := _move_problem(real, cfg.root)):
         sys.exit(f"claude-agents: {problem}")
-    agent = Agent(session, cfg.root, {"name": name, "adopted_from": str(real)})
+    meta = {"name": name, "adopted_from": str(real)}
+    if replacing:
+        # A copy of an agent's session (a new ID, after an account switch)
+        # carries on as that agent: same model, same environment.
+        meta.update({k: replacing.meta[k] for k in ("model", "env") if k in replacing.meta})
+    agent = Agent(session, cfg.root, meta)
     print(f"Adopting session {session} from {real} as {name}"
+          + (f", in place of {replacing.sid}, which is retired" if replacing else "")
           + (f", moving it to {agent.worktree}" if args.move
              else f" ({agent.worktree} -> {real})")
           + (f"; stopping process {', '.join(map(str, pids))}" if pids else "") + ".")
@@ -1348,6 +1406,9 @@ def cmd_adopt(cfg: Config, args) -> None:
               f"{args.grace:.0f}s, once this reply has finished. Log: {log_path}", flush=True)
         _detach(log_path)
         time.sleep(args.grace)
+    if replacing:
+        replacing.update(stopped=True)
+        stop(replacing.sid)
     for pid in pids:
         _stop_process(pid)
     if any(_alive(p) for p in pids):
@@ -1369,8 +1430,12 @@ def cmd_adopt(cfg: Config, args) -> None:
             shutil.rmtree(copied / session, ignore_errors=True)
         if agent.worktree.is_symlink():
             agent.worktree.unlink()
+        if replacing:
+            replacing.update(stopped=None)  # it resumes as it was
         sys.exit(f"claude-agents: could not adopt it: {exc}. Nothing was adopted; "
                  f"the session is stopped and can be resumed where it was.")
+    if replacing:
+        retire(cfg, replacing)
     log(f"adopted {session} as {name}")
     deadline = time.monotonic() + args.wait
     while time.monotonic() < deadline:
@@ -1443,6 +1508,82 @@ def _uuid(parts: dict) -> str:
     return str(parts.get("oauthAccount", {}).get("accountUuid", ""))
 
 
+def live_uuid() -> str | None:
+    """The live account's ID, read without judging the files, or None."""
+    acct = read_json(_live_files()[0]).get("oauthAccount")
+    uid = acct.get("accountUuid") if isinstance(acct, dict) else None
+    return uid if isinstance(uid, str) and uid else None
+
+
+def account_name(uid: str | None) -> str:
+    """A saved account's name for an ID, for logs and alerts; never an email."""
+    name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
+    if name and "@" not in name:
+        return name
+    return "a saved account" if name else "an unsaved account"
+
+
+MOVES_KEY = "approvedAccountMoves"
+
+
+def _login_key(parts: dict) -> str:
+    acct = parts.get("oauthAccount") or {}
+    return f"login:{acct.get('accountUuid', '')}:{acct.get('organizationUuid', '')}"
+
+
+def approve_move(old: dict, new: dict) -> None:
+    """Tell Claude Code that sessions started under saved account ``old``
+    may resume under saved account ``new``: the setting its "don't ask
+    again" answer writes to ~/.claude.json. Only `auth` calls this, for its
+    own switch, so no session ever waits at that dialog."""
+    conf_p = _live_files()[0]
+    conf = read_json(conf_p)
+    moves = conf.get(MOVES_KEY) if isinstance(conf.get(MOVES_KEY), dict) else {}
+    moves[f"{_login_key(old)}>{_login_key(new)}"] = True
+    conf[MOVES_KEY] = moves
+    _write_600(conf_p, conf)
+
+
+def forget_moves(uid: str) -> int:
+    """Drop every approved move from or to account ``uid``; how many."""
+    conf_p = _live_files()[0]
+    conf = read_json(conf_p)
+    moves = conf.get(MOVES_KEY)
+    if not isinstance(moves, dict):
+        return 0
+    keep = {k: v for k, v in moves.items() if f"login:{uid}:" not in k}
+    if len(keep) != len(moves):
+        conf[MOVES_KEY] = keep
+        _write_600(conf_p, conf)
+    return len(moves) - len(keep)
+
+
+def move_agents(agents: list, new_name: str) -> list[str]:
+    """Move each agent to saved account ``new_name``: approve the move from
+    the saved account it last ran under and record the new one. An agent
+    whose last account isn't a saved one is left as it is (the supervisor
+    holds it). Returns the names of those left."""
+    saved = saved_accounts()
+    new = saved[new_name]
+    by_uid = {_uuid(a): (n, a) for n, a in saved.items()}
+    left = []
+    for a in agents:
+        was = a.meta.get("account")
+        if was == _uuid(new):
+            continue
+        if was is None:
+            a.update(account=_uuid(new))
+            continue
+        if was not in by_uid:
+            left.append(a.name)
+            continue
+        old_name, old = by_uid[was]
+        approve_move(old, new)
+        a.update(account=_uuid(new))
+        log(f"{a.name}: moved from account {account_name(was)} to {account_name(_uuid(new))}")
+    return left
+
+
 def save_live(fallback: str | None = None) -> str | None:
     """Save the live account under the saved name with its account ID, else
     ``fallback``, else its login email (lowercased, if it is a valid name),
@@ -1490,6 +1631,23 @@ def other_claudes(cfg: Config) -> list[int]:
 
 
 def cmd_auth(cfg: Config, args) -> None:
+    """`auth`: list, switch, force or delete; after a switch, check that
+    every agent it stopped comes back, and report (exit 1 if any didn't)."""
+    try:
+        resumed = _auth(cfg, args)
+        if not resumed:
+            return
+        lines, ok = settle(resumed)
+    finally:
+        mark_switching(False)
+    print("after the switch:")
+    for line in lines:
+        print("  " + line)
+    if not ok:
+        sys.exit("claude-agents: not every agent came back; see above")
+
+
+def _auth(cfg: Config, args) -> list | None:
     if args.name is None:
         live, saved = live_account(), saved_accounts()
         cur = next((n for n, a in saved.items() if live and _uuid(a) == _uuid(live)), None)
@@ -1500,8 +1658,12 @@ def cmd_auth(cfg: Config, args) -> None:
     if not ACCOUNT_RE.fullmatch(name):
         sys.exit("claude-agents: account names are a login email or a-z, 0-9, ., _, +, @ and -, "
                  f"up to 64, not starting with . or -: {args.name!r}")
+    action = getattr(args, "action", None)
+    if action == "delete":
+        return _auth_delete(cfg, name)
     agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
     agents_ok, cleared, prev = True, False, None
+    mark_switching(True)
     for a in agents:
         a.update(stopped=True)
     try:
@@ -1510,13 +1672,14 @@ def cmd_auth(cfg: Config, args) -> None:
             sys.exit(f"claude-agents: refusing: {len(pids)} other claude process(es) still run "
                      f"({' '.join(map(str, pids))}); nothing changed")
         saved = saved_accounts()
-        if name in saved:
+        if name in saved and action != "force":
             if save_live() == name:
                 print(f"{name} is already in use")
             else:
                 put_live(saved[name])
                 print(f"switched to {name}")
-            return
+            _move_all(cfg, name)
+            return agents
         prev = save_live()
         if prev:
             print(f"saved the account in use as {prev}")
@@ -1526,13 +1689,15 @@ def cmd_auth(cfg: Config, args) -> None:
             sys.exit(f"claude-agents: `claude auth login` failed; nothing saved as {name}")
         if (live := live_account()) is None:
             sys.exit(f"claude-agents: no login found afterwards; nothing saved as {name}")
-        if prev and _uuid(live) == _uuid(saved_accounts().get(prev, {})):
+        # With force on the account in use, logging in as it again is the point.
+        if prev and prev != name and _uuid(live) == _uuid(saved_accounts().get(prev, {})):
             _write_600(account_file(prev), live)
             cleared = False
             sys.exit(f"claude-agents: that login is {prev} again; nothing saved as {name}")
         _write_600(account_file(name), live)
         cleared = False
         print(f"logged in and saved as {name}")
+        _move_all(cfg, name)
     finally:
         # However it ended (Ctrl-C included), never resume the agents logged
         # out: they'd sit at a login prompt the supervisor can't answer.
@@ -1549,6 +1714,149 @@ def cmd_auth(cfg: Config, args) -> None:
                 a.update(stopped=None)
             if agents:
                 print(f"{len(agents)} agent(s) resume within {cfg.poll:.0f}s")
+    return agents
+
+
+# --- after a switch ------------------------------------------------------------------
+#
+# A switch isn't done when the files are written: each agent has to come back
+# at its prompt with remote control. `auth` waits for that, clears the dialogs
+# known to be safe to clear inside its own switch, and reports the rest.
+
+ACCOUNT_DIALOG = "belongs to another account"
+DONT_ASK = re.compile(r"^\W*(\d)\.\s.*don.t ask again", re.IGNORECASE)
+CONTINUE = re.compile(r"^\W*(\d)\.\s+Continue\b", re.IGNORECASE)
+FEEDBACK_DRAFT = "unsent feedback draft"
+SETTLE_S = 240.0
+TRIES = 3
+SWITCHING_FILE = "switching"
+WAKE = ("The supervisor restarted you after a Claude account switch. Background tasks "
+        "didn't survive it: re-read your recent channel messages, then carry on.")
+
+
+def _option(text: str, pattern: re.Pattern) -> str | None:
+    """The digit of the numbered choice on screen that ``pattern`` matches."""
+    for line in text.splitlines():
+        if m := pattern.match(line.strip().strip("│").strip()):
+            return m.group(1)
+    return None
+
+
+def switching_since() -> float | None:
+    """When `auth`'s switch began, if one is under way (its marker is fresh)."""
+    try:
+        at = (state_dir() / SWITCHING_FILE).stat().st_mtime
+    except OSError:
+        return None
+    return at if time.time() - at < SETTLE_S + 120 else None
+
+
+def mark_switching(on: bool) -> None:
+    path = state_dir() / SWITCHING_FILE
+    if on:
+        state_dir().mkdir(parents=True, exist_ok=True)
+        path.touch()
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _keys(sid: str, *keys: str, literal: bool = False) -> None:
+    tmux("send-keys", "-t", f"={sid}:", *(["-l"] if literal else []), *keys)
+
+
+def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
+           clock=time.monotonic, sleep=time.sleep) -> tuple[list[str], bool]:
+    """After `auth`'s switch, until each agent is back at work with remote
+    control or ``wait`` runs out: answer the account dialog with "don't ask
+    again" (only here, inside the switch), confirm it, discard an unsent
+    feedback draft (nothing is sent), restart once an agent that answered so
+    remote control starts, and wake each agent that came back. One without
+    "don't ask again" is stopped and left for a person: carrying on needs a
+    copy of the session, under a new ID. Returns (one line per agent, all
+    back)."""
+    st = {a.sid: {"tries": 0, "restarted": False, "done": None} for a in agents}
+    end = clock() + wait
+    while clock() < end and any(v["done"] is None for v in st.values()):
+        for a in agents:
+            v = st[a.sid]
+            p = pane(a.sid)
+            if v["done"] is not None or not p or p.dead:
+                continue  # done, or the supervisor is (re)starting it
+            text = screen(a.sid) or ""
+            if ACCOUNT_DIALOG in text:
+                digit = _option(text, DONT_ASK)
+                if digit and v["tries"] < TRIES:
+                    v["tries"] += 1
+                    _keys(a.sid, digit)
+                    log(f"{a.name}: answered the account dialog with \"don't ask again\"")
+                elif not digit:
+                    a.update(stopped=True)
+                    stop(a.sid)
+                    v["done"] = ("stopped: Claude Code's account dialog offers no \"don't ask "
+                                 "again\" (going on needs a copy of the session, a person's call)")
+                continue
+            if "Go Back" in text and (digit := _option(text, CONTINUE)) and v["tries"] < TRIES:
+                v["tries"] += 1
+                _keys(a.sid, digit)
+                continue
+            if FEEDBACK_DRAFT in text and v["tries"] < TRIES:
+                v["tries"] += 1
+                _keys(a.sid, "Escape")
+                log(f"{a.name}: discarded an unsent feedback draft (nothing sent)")
+                continue
+            if waiting_prompt(text):
+                continue
+            if v["tries"] and not v["restarted"]:
+                # Remote control doesn't start while the dialog is up.
+                v["restarted"] = True
+                stop(a.sid)
+                continue
+            if RC_ACTIVE in (history(a.sid) or ""):
+                _keys(a.sid, WAKE, literal=True)
+                _keys(a.sid, "Enter")
+                v["done"] = "back at work, woken"
+        if any(v["done"] is None for v in st.values()):
+            sleep(poll)
+    lines, ok = [], True
+    for a in agents:
+        v, p = st[a.sid], pane(a.sid)
+        rc = "yes" if p and not p.dead and RC_ACTIVE in (history(a.sid) or "") else "no"
+        what = v["done"]
+        if what is None or what.startswith("stopped"):
+            ok = False
+        if what is None:
+            text = screen(a.sid) if p and not p.dead else None
+            what = ("not running" if text is None else
+                    f"stuck at: {waiting_prompt(text) or 'a screen with no remote control'}")
+        lines.append(f"{a.name} ({a.sid}): remote control {rc}; {what}")
+    return lines, ok
+
+
+def _move_all(cfg: Config, name: str) -> None:
+    """Inside `auth`'s switch: move every agent, stopped ones too, to ``name``."""
+    left = move_agents(list_agents(cfg.root), name)
+    if left:
+        print("claude-agents: last ran under an account that isn't saved, so not moved "
+              f"(the supervisor holds them): {', '.join(left)}", file=sys.stderr)
+
+
+def _auth_delete(cfg: Config, name: str) -> None:
+    """Delete saved account ``name`` and the moves approved for it. Not the
+    account in use, and nothing is switched."""
+    saved = saved_accounts()
+    if name not in saved:
+        sys.exit(f"claude-agents: no saved account {name}")
+    uid = _uuid(saved[name])
+    if uid and uid == live_uuid():
+        sys.exit(f"claude-agents: {name} is the account in use; switch away from it first")
+    account_file(name).unlink()
+    if other_claudes(cfg):
+        # Running sessions rewrite ~/.claude.json; leave it to them.
+        print(f"deleted {name}; its approved account moves stay in ~/.claude.json while "
+              "claude runs (harmless: the supervisor's own record guards the agents)")
+        return
+    dropped = forget_moves(uid) if uid else 0
+    print(f"deleted {name}" + (f" and {dropped} approved account move(s)" if dropped else ""))
 
 
 # --- account rotation ----------------------------------------------------------------
@@ -1637,10 +1945,13 @@ def bad_account_names(names: list[str]) -> int:
 class Rotation:
     """The supervisor's account rotation (off without AGENTS_ACCOUNTS)."""
 
-    def __init__(self, cfg: Config, read=None, clock=time.time) -> None:
+    def __init__(self, cfg: Config, read=None, clock=time.time, run_auth=None) -> None:
         self.cfg = cfg
         self.read = read or read_usage
         self.clock = clock
+        self.run_auth = run_auth or _spawn_auth
+        self.child = None  # the `auth NAME` switching now, and what it switches
+        self.switching: tuple[str, str, float] | None = None
         self.next_read = 0.0
         self.unknown_since: float | None = None
         self.said: set[str] = set()  # alerts sent once until things change
@@ -1665,6 +1976,8 @@ class Rotation:
     def check(self, agents: list[Agent]) -> None:
         if not self.cfg.accounts:
             return
+        if self.child is not None and not self._switched():
+            return  # one switch at a time
         now = self.clock()
         if now < self.next_read:
             return
@@ -1709,18 +2022,43 @@ class Rotation:
         self.switch(agents, shown, name, top)
 
     def switch(self, agents: list[Agent], shown: str, name: str, top: float) -> None:
-        """Stop the agents, save the live account (its refresh token moves on
-        as it runs), put ``name`` in, and let the next tick resume them."""
-        stop(*(a.sid for a in agents if not a.meta.get("stopped")))
-        if other_claudes(self.cfg):
-            log(f"usage: a claude process outlived the stop; not switching to {name}")
-            return
-        save_live()
-        put_live(saved_accounts()[name])
-        self.said -= {"rotate-none", "rotate-blocked"}
-        log(f"usage: {shown} at {top:.0f}%; switched every agent to {name}")
-        send_alert(self.cfg, None, "rotated",
-                   f"{self.cfg.host}: {shown} reached {top:.0f}%; agents switched to {name}")
+        """Switch as `claude-agents auth NAME` does, by running it: it moves
+        the agents between saved accounts and checks each one comes back,
+        while this loop goes on starting them. Its result is read on a later
+        tick (`_switched`)."""
+        log(f"usage: {shown} at {top:.0f}%; switching every agent to {name}")
+        self.child = self.run_auth(name)
+        self.switching = (shown, name, top)
+
+    def _switched(self) -> bool:
+        """Whether the running switch has ended; if so, report it."""
+        rc = self.child.poll()
+        if rc is None:
+            return False
+        out = self.child.stdout.read() if self.child.stdout else ""
+        shown, name, top = self.switching
+        self.child = self.switching = None
+        report = "\n".join(line.strip() for line in out.splitlines()
+                            if line.startswith("  ") or "claude-agents:" in line)
+        if rc == 0:
+            self.said -= {"rotate-none", "rotate-blocked"}
+            log(f"usage: switched every agent to {name}")
+            send_alert(self.cfg, None, "rotated",
+                       f"{self.cfg.host}: {shown} reached {top:.0f}%; agents switched to "
+                       f"{name}\n{report}")
+        else:
+            log(f"usage: the switch to {name} didn't finish cleanly (exit {rc})")
+            send_alert(self.cfg, None, "rotate-incomplete",
+                       f"{self.cfg.host}: {shown} reached {top:.0f}%; the switch to {name} "
+                       f"didn't finish cleanly (exit {rc}):\n{report}")
+        return True
+
+
+def _spawn_auth(name: str):
+    """Run `claude-agents auth NAME` in the background, its output kept."""
+    return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "auth", name],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, start_new_session=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1750,6 +2088,9 @@ def main(argv: list[str] | None = None) -> None:
     g.add_argument("--dir")
     p.add_argument("--name", help="default: the session's own name")
     p.add_argument("--move", action="store_true")
+    p.add_argument("--replace", action="store_true",
+                   help="take the place of the agent already called NAME: its model and "
+                        "environment carry over, and it is retired")
     p.add_argument("--dry-run", action="store_true", help="check and show the plan; change nothing")
     p.add_argument("--grace", type=float, default=10.0,
                    help="seconds to wait before stopping, when adopting the session running us")
@@ -1757,6 +2098,9 @@ def main(argv: list[str] | None = None) -> None:
                    help="seconds to wait for the supervisor to start it (0: don't)")
     p = sub.add_parser("auth")
     p.add_argument("name", nargs="?")
+    p.add_argument("action", nargs="?", choices=("force", "delete"),
+                   help="force: log in afresh as NAME, ignoring its saved login; "
+                        "delete: delete NAME's saved login, switching nothing")
     args = ap.parse_args(argv)
     cfg = load_config()
     if args.cmd == "run":

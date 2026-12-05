@@ -84,10 +84,11 @@ claude-agents start AGENT                   let it run again (resuming its conve
 claude-agents restart AGENT                 clean stop; the supervisor resumes it at once
 claude-agents retire AGENT                  stop it and move it to AGENTS_ROOT/.retired
 claude-agents revive AGENT                  move it back; it resumes where it left off
-claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run]
+claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run] [--replace]
                                             take over a session running elsewhere
-claude-agents auth [NAME]                   the Claude account in use; switch every agent
-                                            to saved account NAME, or log in and save it
+claude-agents auth [NAME [force|delete]]    the Claude account in use; switch every agent
+                                            to saved account NAME, or log in and save it;
+                                            force: log in afresh; delete: forget NAME
 ```
 
 In tmux, each agent is a session named by its session ID, with its one
@@ -183,19 +184,59 @@ Like them, it is plain JSON on disk: on a host whose home directory isn't
 on an encrypted volume, every saved account's refresh token sits there
 unencrypted. Encrypt the volume that holds `/home`.
 
+`claude-agents auth NAME force` logs in afresh as NAME, ignoring its saved
+login (and replacing it), even when NAME is the account in use.
+`claude-agents auth NAME delete` deletes NAME's saved login, switching
+nothing; it refuses the account in use, and also drops the moves approved
+for NAME (below) unless a `claude` runs, which rewrites that file itself.
+
+**Every agent stays on the account it last ran under, unless `auth` moves
+it.** Claude Code asks before resuming a session under an account other
+than the one it started under ("This session belongs to another account"),
+and an unattended agent sits at that question unseen; its "don't ask
+again" answer is kept for the whole host, so it can't be the guard. So each
+agent's JSON records `account`, the account it last started under, and the
+supervisor starts an agent only under that account: one whose account
+differs is held, logged, and reported once through `AGENTS_ALERT_CMD`
+(`account-moved`) until `auth` moves it. Only a switch by `auth` moves
+agents, and only between two saved accounts: it records the new account for
+each and writes Claude Code's own approval of that one move
+(`approvedAccountMoves` in `~/.claude.json`), so the agents resume with no
+dialog. An agent last run under an account that isn't saved is not moved.
+An agent found at the dialog outside a switch is stopped and reported
+(`account-dialog`), never answered.
+
+**After a switch, `auth` checks that every agent comes back** (up to 4
+minutes). It reads each agent's screen; inside its own switch it answers
+the account dialog with "don't ask again" and confirms it (then restarts
+the agent once, since remote control doesn't start while the dialog is up),
+and discards an unsent feedback draft (Esc: nothing is sent). An account
+dialog without "don't ask again" means going on needs a copy of the session
+under a new ID (see `adopt --replace`), so that agent is stopped and left
+for a person. Each agent that comes back at work with "/remote-control is
+active" is sent a short message saying it was restarted. It then prints one
+line per agent (name, session ID, remote control, state) and exits 1 if any
+didn't come back.
+
 **Rotating accounts when one is nearly used up.** With `AGENTS_ACCOUNTS`
 (saved account names, in order), the supervisor reads the live account's
 usage every 5 minutes (`GET https://api.anthropic.com/api/oauth/usage`, with
 the live access token in the `Authorization` header only, through no proxy
 and following no redirect). When any usage window reaches `AGENTS_ROTATE_AT`
 percent (default 98), it switches every agent to the next saved account in
-the list, wrapping round, as `auth NAME` does: it stops them, saves the live
-login back under its name, writes the next one in, and they resume. It skips
+the list, wrapping round, by running `claude-agents auth NAME` in the
+background: the switch, the move between saved accounts and the check that
+every agent comes back are `auth`'s, and the supervisor goes on starting the
+agents meanwhile. One switch at a time: no usage is read while one runs. It skips
 an account it rotated away from until that account's window resets (an hour
 if the read gave no reset time; kept in the state directory's
 `accounts.json`). It never logs in: only accounts already saved with `auth`
 are used, and a name not saved is skipped. Through `AGENTS_ALERT_CMD`, with
-`$ALERT_AGENT` empty, it says `rotated` (old and new names) on each switch.
+`$ALERT_AGENT` empty, it says `rotated` (old and new names, and `auth`'s
+line per agent) when a switch ends cleanly, and `rotate-incomplete`, with
+those lines, when `auth` exits non-zero: an agent that didn't come back,
+such as one at a login screen because the account's saved login has
+expired.
 It says `rotate-none` once when no account is free (it then stays where it
 is), and `rotate-blocked` once when a `claude` process outside the
 supervisor runs, which it won't stop (it switches at a later read, once it
@@ -253,7 +294,15 @@ server's sessions included, with its conversation:
 claude-agents adopt --session 3f2a…            # or --dir <its directory>
 claude-agents adopt --session 3f2a… --move     # relocate it into AGENTS_ROOT
 claude-agents adopt --session 3f2a… --dry-run
+claude-agents adopt --session 3f2a… --name Builder --replace
 ```
+
+With `--replace`, the session takes the place of the agent already called
+NAME, typically a copy of that agent's own session (Claude Code's "Copy to
+<account> and continue" makes one, under a new ID): it keeps that agent's
+`model` and `env`, the old agent is stopped just before and retired just
+after, so the name is never without an agent, and if adopting fails the old
+agent resumes as it was.
 
 It finds the session's directory, and the process running it, from Claude
 Code's session files (`~/.claude/sessions/*.json` lists every running
