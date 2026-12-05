@@ -2054,7 +2054,8 @@ class UsageWatch:
             else:
                 what = "usage unknown until in use"
             listed.append(f"{n} ({what})")
-        log(f"usage: {shown} at {top:.0f}%; alerting")
+        if key not in self.said:
+            log(f"usage: {shown} at {top:.0f}%; alerting")
         self._once("usage-high", key,
                    f"{self.cfg.host}: {shown} is at {top:.0f}% of a usage window"
                    + (f" (it resets {_clock_text(max(resets))})" if resets else "")
