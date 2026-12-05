@@ -84,10 +84,11 @@ claude-agents start AGENT                   let it run again (resuming its conve
 claude-agents restart AGENT                 clean stop; the supervisor resumes it at once
 claude-agents retire AGENT                  stop it and move it to AGENTS_ROOT/.retired
 claude-agents revive AGENT                  move it back; it resumes where it left off
-claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run]
+claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run] [--replace]
                                             take over a session running elsewhere
-claude-agents auth [NAME]                   the Claude account in use; switch every agent
-                                            to saved account NAME, or log in and save it
+claude-agents auth [NAME [force|delete]]    the Claude account in use; switch every agent
+                                            to saved account NAME, or log in and save it;
+                                            force: log in afresh; delete: forget NAME
 ```
 
 In tmux, each agent is a session named by its session ID, with its one
@@ -183,6 +184,51 @@ Like them, it is plain JSON on disk: on a host whose home directory isn't
 on an encrypted volume, every saved account's refresh token sits there
 unencrypted. Encrypt the volume that holds `/home`.
 
+`claude-agents auth NAME force` logs in afresh as NAME, ignoring its saved
+login (and replacing it), even when NAME is the account in use.
+`claude-agents auth NAME delete` deletes NAME's saved login, switching
+nothing; it refuses the account in use, and also drops the moves approved
+for NAME (below) unless a `claude` runs, which rewrites that file itself.
+
+**Every agent stays on the account it last ran under, unless `auth` moves
+it.** Claude Code asks before resuming a session under an account other
+than the one it started under ("This session belongs to another account"),
+and an unattended agent sits at that question unseen; its "don't ask
+again" answer is kept for the whole host, so it can't be the guard. So each
+agent's JSON records `account`, the account it last started under, and the
+supervisor starts an agent only under that account: one whose account
+differs is held, logged, and reported once through `AGENTS_ALERT_CMD`
+(`account-moved`) until `auth` moves it. Only a switch by `auth` moves
+agents, and only between two saved accounts: it records the new account for
+each and writes Claude Code's own approval of that one move
+(`approvedAccountMoves` in `~/.claude.json`), so the agents resume with no
+dialog. An agent last run under an account that isn't saved is not moved.
+An agent found at the dialog outside a switch is stopped and reported
+(`account-dialog`), never answered.
+
+**After a switch, `auth` checks that every agent comes back** (up to 4
+minutes). It reads each agent's screen; inside its own switch it answers
+the account dialog with "don't ask again" and confirms it (then restarts
+the agent once, since remote control doesn't start while the dialog is up),
+and discards an unsent feedback draft (Esc: nothing is sent). Where the
+account dialog has no "don't ask again" (the account the session started
+under isn't known to this one), it chooses "Copy to <account> and
+continue", found by its words, not its place in the list, and confirms it if
+asked. The copy is a new session with a new ID, so once its conversation is
+filed `auth` moves the agent onto it: same name, same directory, every field
+of its record but the ID, plus `copied_from`. The old record goes to
+`.retired` (nothing is deleted), and the supervisor resumes the copy, which
+also starts remote control. The agent's line in the report says it carries
+on as a copy, and so under a new XMPP address, and with `$AGENTS_ALERT_CMD`
+an alert (`session-copied`) names the old and new session IDs, since that
+address is how its peers reach it. The new record is written before the
+old one leaves, and a step that fails is undone, so the name always has an
+agent (the old one, stopped, if the move didn't finish). A dialog with neither choice
+stops the agent and leaves it for a person. Each agent that comes back at work with "/remote-control is
+active" is sent a short message saying it was restarted. It then prints one
+line per agent (name, session ID, remote control, state) and exits 1 if any
+didn't come back.
+
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
 while it has a background task running makes Claude Code offer "move to
 background and exit". That forks the session under Claude Code's daemon, and
@@ -231,7 +277,15 @@ server's sessions included, with its conversation:
 claude-agents adopt --session 3f2a…            # or --dir <its directory>
 claude-agents adopt --session 3f2a… --move     # relocate it into AGENTS_ROOT
 claude-agents adopt --session 3f2a… --dry-run
+claude-agents adopt --session 3f2a… --name Builder --replace
 ```
+
+With `--replace`, the session takes the place of the agent already called
+NAME, typically a copy of that agent's own session (Claude Code's "Copy to
+<account> and continue" makes one, under a new ID): it keeps that agent's
+`model` and `env`, the old agent is stopped just before and retired just
+after, so the name is never without an agent, and if adopting fails the old
+agent resumes as it was.
 
 It finds the session's directory, and the process running it, from Claude
 Code's session files (`~/.claude/sessions/*.json` lists every running
