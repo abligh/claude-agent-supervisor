@@ -1178,7 +1178,7 @@ def test_the_dialog_outside_a_switch_stops_the_agent(auth_home: Path, monkeypatc
     a = _agent(auth_home, "reviewer")
     alerts = _Alerts()
     monkeypatch.setattr(ca, "send_alert", alerts)
-    monkeypatch.setattr(ca, "screen", lambda sid: "This session belongs to another account\n")
+    monkeypatch.setattr(ca, "screen", lambda sid: DIALOG)
     sup = ca.Supervisor(cfg)
     assert sup._account_dialog(a)
     assert ca.read_json(a.json_path)["stopped"] is True
@@ -1285,6 +1285,47 @@ CONFIRM = """
 """
 BACK = "> \n /remote-control is active\n"
 
+# Screens that only mention the dialogs (the review's probe and friends).
+MENTIONS = [
+    '⏺ Reading the diff:\n  ACCOUNT_DIALOG = "belongs to another account"\n\n> \n  ? for shortcuts\n',
+    "⏺ The agent was at:" + DIALOG + "\n> \n  ? for shortcuts\n",
+    "⏺ This session belongs to another account, it said.\n"
+    " 4. Continue, and don't ask again\n\n> \n  ? for shortcuts\n",
+    "⏺ settle presses Esc on: You have 1 unsent feedback draft — Esc to discard and exit\n"
+    "\n> \n  ? for shortcuts\n",
+    " Allow this command?\n  grep 'This session belongs to another account' x\n"
+    " ❯ 1. Yes\n   2. No\n Esc to cancel\n",
+]
+
+
+@pytest.mark.parametrize("text", MENTIONS)
+def test_a_screen_that_only_mentions_the_dialog_stops_nothing(auth_home: Path, monkeypatch,
+                                                               text: str) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    a = _agent(auth_home, "reviewer")
+    monkeypatch.setattr(ca, "send_alert", _Alerts())
+    monkeypatch.setattr(ca, "screen", lambda sid: text)
+    assert ca.account_dialog(text) is None and not ca.feedback_draft(text)
+    assert not ca.Supervisor(cfg)._account_dialog(a)
+    assert not ca.read_json(a.json_path).get("stopped")
+
+
+@pytest.mark.parametrize("text", MENTIONS)
+def test_settle_types_nothing_on_a_screen_that_only_mentions_it(home: Path, monkeypatch,
+                                                                text: str) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [text]})
+    ca.settle([a], wait=10, poll=1, clock=panes.clock, sleep=panes.sleep)
+    assert panes.keys == [] and panes.stopped == []
+
+
+def test_the_real_dialogs_are_found() -> None:
+    assert ca.account_dialog(DIALOG) and ca._option(ca.account_dialog(DIALOG), ca.DONT_ASK) == "4"
+    assert ca.confirm_dialog(CONFIRM) and ca.account_dialog(CONFIRM) is None
+    assert ca.feedback_draft("x\n You have 1 unsent feedback draft — Enter to review & send"
+                             " · Esc to discard and exit\n")
+
 
 def test_settle_answers_the_dialog_restarts_once_and_wakes(home: Path, monkeypatch) -> None:
     cfg = _cfg(home)
@@ -1344,6 +1385,43 @@ def test_auth_reports_and_exits_1_when_one_doesnt_come_back(auth_home: Path, mon
         ca.cmd_auth(cfg, _args(name="second"))
     assert "reviewer (x): stuck at: y" in capsys.readouterr().out
     assert ca.switching_since() is None
+
+
+@pytest.mark.parametrize("before", [None, True])
+def test_a_failed_adopt_replace_leaves_the_old_agent_as_it_was(home: Path, monkeypatch,
+                                                               tmp_path: Path, before) -> None:
+    cfg = _cfg(home)
+    work = tmp_path / "work"
+    work.mkdir()
+    old = ca.Agent(str(uuid.uuid4()), cfg.root, {"name": "Builder", "stopped": before})
+    old.worktree.symlink_to(work)
+    old.save()
+    _conversation(work, str(uuid.uuid4()))
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    real_save = ca.Agent.save
+
+    def save(self):
+        if self.sid != old.sid:
+            raise OSError("disk full")
+        real_save(self)
+    monkeypatch.setattr(ca.Agent, "save", save)
+    with pytest.raises(SystemExit):
+        ca.cmd_adopt(cfg, _args(session=None, dir=str(work), name="Builder", move=False,
+                                dry_run=False, grace=0, wait=0, replace=True))
+    assert ca.read_json(old.json_path).get("stopped") == before
+
+
+def test_auth_marks_the_switch_afresh_before_its_check(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    _agent(auth_home, "reviewer")
+    marks = []
+    real = ca.mark_switching
+    monkeypatch.setattr(ca, "mark_switching", lambda on: (marks.append(on), real(on)))
+    monkeypatch.setattr(ca, "settle", lambda agents: (marks.append("settle"), ([], True))[1])
+    ca.cmd_auth(cfg, _args(name="second"))
+    assert marks[-3:] == [True, "settle", False]
 
 
 def test_adopt_replace_keeps_model_and_env_and_retires_the_old(home: Path, monkeypatch,

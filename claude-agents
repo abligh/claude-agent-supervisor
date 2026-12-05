@@ -644,6 +644,7 @@ def start(agent: Agent, cfg: Config) -> None:
 # at one for hours with nothing to show for it anywhere but its terminal.
 _CHOICE = re.compile(r"^\s*[❯>]\s*1\.\s")
 _FOOTER = "Esc to cancel"
+_PROMPT = re.compile(r"^\s*(>|❯)(\s|$)|for shortcuts")
 _RULE = re.compile(r"^\s*[─━]{10,}")
 
 
@@ -736,20 +737,33 @@ def waiting_prompt(text: str | None) -> str | None:
     box-drawing and blank lines are dropped and the rest joined, so the text
     names the tool, the command and, for auto mode, the reason it stopped.
     """
+    block = dialog_block(text)
+    if block is None:
+        return None
+    body = [line for line in block if not _CHOICE.match(line) and not re.match(r"^\d+\.\s", line)]
+    summary = " ".join(" ".join(body).split())
+    return summary[:600] or "a dialog"
+
+
+def dialog_block(text: str | None) -> list[str] | None:
+    """The lines of the dialog at the bottom of the screen (below the last
+    horizontal rule, above the footer, choices included, stripped of box
+    drawing and blanks), or None if there is no dialog there."""
     if not text:
         return None
     lines = text.rstrip().splitlines()[-40:]
+    # The footer is at the bottom (at most 2 lines below it, none a prompt):
+    # a dialog replaces the prompt, so one quoted in the conversation, with
+    # the prompt below it, isn't one.
     footer = next((i for i in range(len(lines) - 1, -1, -1) if _FOOTER in lines[i]), None)
-    if footer is None or not any(_CHOICE.match(line) for line in lines[:footer]):
+    if footer is None or len(lines) - 1 - footer > 2 or any(
+            _PROMPT.match(line) for line in lines[footer + 1:]):
+        return None
+    if not any(_CHOICE.match(line) for line in lines[:footer]):
         return None
     top = max((i for i in range(footer) if _RULE.match(lines[i])), default=-1) + 1
-    body = []
-    for line in lines[top:footer]:
-        line = line.strip().strip("│╭╮╰╯").strip()
-        if line and not _CHOICE.match(line) and not re.match(r"^\d+\.\s", line):
-            body.append(line)
-    summary = " ".join(" ".join(body).split())
-    return summary[:600] or "a dialog"
+    block = [line.strip().strip("│╭╮╰╯").strip() for line in lines[top:footer]]
+    return [line for line in block if line]
 
 
 @dataclass
@@ -875,7 +889,7 @@ class Supervisor:
     def _account_dialog(self, agent: Agent) -> bool:
         """Claude Code's "belongs to another account" dialog outside `auth`'s
         switch: stop the agent and alert, never answer it. True if stopped."""
-        if switching_since() is not None or ACCOUNT_DIALOG not in (screen(agent.sid) or ""):
+        if switching_since() is not None or account_dialog(screen(agent.sid)) is None:
             return False
         agent.update(stopped=True)
         stop(agent.sid)
@@ -1391,11 +1405,14 @@ def cmd_adopt(cfg: Config, args) -> None:
         _detach(log_path)
         time.sleep(args.grace)
     if replacing:
+        was_stopped = replacing.meta.get("stopped")
         replacing.update(stopped=True)
         stop(replacing.sid)
     for pid in pids:
         _stop_process(pid)
     if any(_alive(p) for p in pids):
+        if replacing:
+            replacing.update(stopped=was_stopped)  # as it was
         sys.exit("claude-agents: the session is still running; not adopting it")
 
     # The conversation is in place before the entries appear, and the JSON
@@ -1415,7 +1432,7 @@ def cmd_adopt(cfg: Config, args) -> None:
         if agent.worktree.is_symlink():
             agent.worktree.unlink()
         if replacing:
-            replacing.update(stopped=None)  # it resumes as it was
+            replacing.update(stopped=was_stopped)  # as it was
         sys.exit(f"claude-agents: could not adopt it: {exc}. Nothing was adopted; "
                  f"the session is stopped and can be resumed where it was.")
     if replacing:
@@ -1621,6 +1638,7 @@ def cmd_auth(cfg: Config, args) -> None:
         resumed = _auth(cfg, args)
         if not resumed:
             return
+        mark_switching(True)  # afresh: a login by hand may have taken a while
         lines, ok = settle(resumed)
     finally:
         mark_switching(False)
@@ -1707,10 +1725,12 @@ def _auth(cfg: Config, args) -> list | None:
 # at its prompt with remote control. `auth` waits for that, clears the dialogs
 # known to be safe to clear inside its own switch, and reports the rest.
 
-ACCOUNT_DIALOG = "belongs to another account"
+ACCOUNT_DIALOG = "This session belongs to another account"
 DONT_ASK = re.compile(r"^\W*(\d)\.\s.*don.t ask again", re.IGNORECASE)
 CONTINUE = re.compile(r"^\W*(\d)\.\s+Continue\b", re.IGNORECASE)
-FEEDBACK_DRAFT = "unsent feedback draft"
+GO_BACK = re.compile(r"^\W*\d\.\s+Go Back\b", re.IGNORECASE)
+FEEDBACK_DRAFT = re.compile(r"^\s*You have \d+ unsent feedback drafts?\b.*Esc to discard",
+                            re.IGNORECASE)
 SETTLE_S = 240.0
 TRIES = 3
 SWITCHING_FILE = "switching"
@@ -1718,12 +1738,36 @@ WAKE = ("The supervisor restarted you after a Claude account switch. Background 
         "didn't survive it: re-read your recent channel messages, then carry on.")
 
 
-def _option(text: str, pattern: re.Pattern) -> str | None:
-    """The digit of the numbered choice on screen that ``pattern`` matches."""
-    for line in text.splitlines():
-        if m := pattern.match(line.strip().strip("│").strip()):
+def _option(block: list[str], pattern: re.Pattern) -> str | None:
+    """The digit of the dialog's numbered choice that ``pattern`` matches."""
+    for line in block:
+        if m := pattern.match(line):
             return m.group(1)
     return None
+
+
+def account_dialog(text: str | None) -> list[str] | None:
+    """The dialog block when the screen's dialog is Claude Code's "This
+    session belongs to another account": its title, the block's first line
+    that isn't a choice. The words alone, anywhere else on screen (in the
+    conversation, or in a dialog quoting them), don't count."""
+    block = dialog_block(text)
+    title = next((line for line in block or () if not _CHOICE.match(line)
+                  and not re.match(r"^\d+\.\s", line)), "")
+    return block if title.startswith(ACCOUNT_DIALOG) else None
+
+
+def confirm_dialog(text: str | None) -> list[str] | None:
+    """The dialog block when it offers Go Back and Continue."""
+    block = dialog_block(text)
+    return block if block and _option(block, CONTINUE) and any(
+        GO_BACK.match(line) for line in block) else None
+
+
+def feedback_draft(text: str | None) -> bool:
+    """Whether the screen ends at Claude Code's unsent-feedback-draft prompt."""
+    tail = [line for line in (text or "").splitlines() if line.strip()][-3:]
+    return any(FEEDBACK_DRAFT.match(line) for line in tail)
 
 
 def switching_since() -> float | None:
@@ -1767,8 +1811,8 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
             if v["done"] is not None or not p or p.dead:
                 continue  # done, or the supervisor is (re)starting it
             text = screen(a.sid) or ""
-            if ACCOUNT_DIALOG in text:
-                digit = _option(text, DONT_ASK)
+            if (block := account_dialog(text)) is not None:
+                digit = _option(block, DONT_ASK)
                 if digit and v["tries"] < TRIES:
                     v["tries"] += 1
                     _keys(a.sid, digit)
@@ -1779,11 +1823,11 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
                     v["done"] = ("stopped: Claude Code's account dialog offers no \"don't ask "
                                  "again\" (going on needs a copy of the session, a person's call)")
                 continue
-            if "Go Back" in text and (digit := _option(text, CONTINUE)) and v["tries"] < TRIES:
+            if (block := confirm_dialog(text)) and v["tries"] and v["tries"] < TRIES:
                 v["tries"] += 1
-                _keys(a.sid, digit)
+                _keys(a.sid, _option(block, CONTINUE))
                 continue
-            if FEEDBACK_DRAFT in text and v["tries"] < TRIES:
+            if feedback_draft(text) and v["tries"] < TRIES:
                 v["tries"] += 1
                 _keys(a.sid, "Escape")
                 log(f"{a.name}: discarded an unsent feedback draft (nothing sent)")
