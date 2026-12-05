@@ -1446,7 +1446,7 @@ def test_adopt_replace_keeps_model_and_env_and_retires_the_old(home: Path, monke
         (copy, "opus", {"XMPP_AUTO_JOIN": ""})]
     assert (cfg.root / ".retired" / f"{old.sid}.json").exists()
 
-# --- account rotation (#4) -----------------------------------------------------------
+# --- usage alerts (#4) --------------------------------------------------------------
 
 
 class _Clock:
@@ -1460,38 +1460,24 @@ class _Clock:
 @pytest.fixture
 def rot(auth_home: Path, monkeypatch):
     """Three saved accounts, a, b and c; a is live. Returns a maker of
-    (Rotation, alerts, clock, usage) where usage is the list read returns."""
+    (UsageWatch, alerts, clock, usage) where usage is the list read returns."""
     for uid in ("c", "b", "a"):
         _login(auth_home, f"uuid-{uid}", f"tok-{uid}")
         ca.save_live(uid)
     alerts = _Alerts()
     monkeypatch.setattr(ca, "send_alert", alerts)
-    monkeypatch.setattr(ca, "pane", lambda sid: None)
+    switched = []
+    monkeypatch.setattr(ca, "put_live", lambda parts: switched.append(parts))
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: switched.append(sids))
 
     def make(accounts=("a", "b", "c"), **kw):
         cfg = _cfg(auth_home, alert_cmd="true", host="host1", accounts=list(accounts), **kw)
         usage = {"windows": [(10.0, None)]}
         clock = _Clock()
-        return (ca.Rotation(cfg, read=lambda: usage["windows"], clock=clock,
-                            run_auth=_FakeAuth(auth_home)), alerts, clock, usage)
+        w = ca.UsageWatch(cfg, read=lambda: usage["windows"], clock=clock)
+        w.switched = switched
+        return w, alerts, clock, usage
     return make
-
-
-class _FakeAuth:
-    """`claude-agents auth NAME` as a child, done at once: switches the
-    live account as auth would, then reports `rc`."""
-
-    def __init__(self, home: Path, rc: int = 0, report: str = "") -> None:
-        self.home, self.rc, self.report, self.ran = home, rc, report, []
-
-    def __call__(self, name: str):
-        import io
-        self.ran.append(name)
-        ca.save_live()
-        ca.put_live(ca.saved_accounts()[name])
-        done = argparse.Namespace(poll=lambda: self.rc,
-                                  stdout=io.StringIO(f"after the switch:\n{self.report}"))
-        return done
 
 
 def _live_name() -> str:
@@ -1503,87 +1489,71 @@ def _tick(r, clock, agents=()) -> None:
     r.check(list(agents))
 
 
-def test_it_rotates_at_the_threshold_and_not_below(rot) -> None:
+def test_it_alerts_at_the_threshold_and_never_switches(rot) -> None:
     r, alerts, clock, usage = rot()
     usage["windows"] = [(97.9, None), (50.0, None)]
     _tick(r, clock)
-    assert _live_name() == "a" and alerts.sent == []
-    usage["windows"] = [(98.0, clock.now + 7200), (50.0, None)]
+    assert alerts.sent == []
+    reset = clock.now + 7200
+    usage["windows"] = [(98.0, reset), (50.0, None)]
     _tick(r, clock)
-    assert _live_name() == "b" and r.run_auth.ran == ["b"]
-    usage["windows"] = [(10.0, None)]
-    _tick(r, clock)                       # the switch's result is read
-    assert alerts.sent == [("rotated", "host1: a reached 98%; agents switched to b\n")]
+    [(event, text)] = alerts.sent
+    assert event == "usage-high"
+    assert text == (f"host1: a is at 98% of a usage window (it resets {ca._clock_text(reset)})."
+                    " Saved accounts: a (in use), b (usage unknown until in use), "
+                    "c (usage unknown until in use). To move every agent: "
+                    "`claude-agents auth NAME`.")
+    assert _live_name() == "a" and r.switched == []
 
 
-def test_a_switch_that_ends_badly_alerts_with_its_report(rot) -> None:
-    r, alerts, clock, usage = rot()
-    r.run_auth.rc, r.run_auth.report = 1, "  Builder (x): remote control no; stuck at: Log in"
-    usage["windows"] = [(99.0, None)]
-    _tick(r, clock)
-    usage["windows"] = [(10.0, None)]
-    _tick(r, clock)
-    event, text = alerts.sent[0]
-    assert event == "rotate-incomplete" and "exit 1" in text
-    assert "Builder (x): remote control no; stuck at: Log in" in text
-
-
-def test_no_read_and_no_switch_while_one_runs(rot) -> None:
+def test_once_per_window_and_again_after_it_drops(rot) -> None:
     r, alerts, clock, usage = rot()
     usage["windows"] = [(99.0, None)]
-    _tick(r, clock)
-    r.child = argparse.Namespace(poll=lambda: None, stdout=None)   # still switching
-    reads = []
-    r.read = lambda: reads.append(1) or [(99.0, None)]
     for _ in range(3):
         _tick(r, clock)
-    assert reads == [] and r.run_auth.ran == ["b"]
+    assert len(alerts.sent) == 1
+    usage["windows"] = [(20.0, None)]
+    _tick(r, clock)
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    assert len(alerts.sent) == 2
+
+
+def test_a_used_up_account_is_named_so_after_a_switch_by_hand(rot) -> None:
+    r, alerts, clock, usage = rot()
+    reset = clock.now + 7200
+    usage["windows"] = [(99.0, reset)]
+    _tick(r, clock)
+    # A person switches to b by hand (`auth b`), and b fills up too.
+    conf_p, cred_p = ca._live_files()
+    saved_b = ca.saved_accounts()["b"]
+    conf_p.write_text(json.dumps({"oauthAccount": saved_b["oauthAccount"]}))
+    cred_p.write_text(json.dumps({"claudeAiOauth": saved_b["claudeAiOauth"]}))
+    _tick(r, clock)
+    text = alerts.sent[-1][1]
+    assert text.startswith("host1: b is at 99%")
+    assert f"a (used up until {ca._clock_text(reset)})" in text and "b (in use)" in text
+
+
+def test_a_name_not_saved_is_said_to_be(rot) -> None:
+    r, alerts, clock, usage = rot(accounts=("a", "d"))
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    assert "d (not saved)" in alerts.sent[0][1]
 
 
 def test_the_threshold_is_configurable(rot, tmp_path: Path) -> None:
-    (tmp_path / "c.env").write_text("AGENTS_ACCOUNTS=a, b\nAGENTS_ROTATE_AT=90\n")
+    (tmp_path / "c.env").write_text("AGENTS_ACCOUNTS=a, b\nAGENTS_USAGE_ALERT_AT=90\n")
     cfg = ca.load_config(tmp_path / "c.env")
-    assert (cfg.accounts, cfg.rotate_at) == (["a", "b"], 90.0)
+    assert (cfg.accounts, cfg.alert_at) == (["a", "b"], 90.0)
     assert ca.load_config(tmp_path / "none.env").accounts == []
 
 
-def test_the_order_wraps_round(rot) -> None:
-    assert ca.next_account(["a", "b", "c"], "c", {}, {"a", "b", "c"}, 0.0) == "a"
-    assert ca.next_account(["a", "b", "c"], None, {}, {"a", "b", "c"}, 0.0) == "a"
-    assert ca.next_account(["a", "b", "c"], "b", {}, {"a", "c"}, 0.0) == "c"
-
-
-def test_a_used_up_account_is_skipped_until_its_reset(rot) -> None:
-    r, alerts, clock, usage = rot()
-    reset = clock.now + 10 * ca.USAGE_EVERY_S
-    usage["windows"] = [(99.0, reset)]
-    _tick(r, clock)                        # a -> b, a used up until reset
-    _tick(r, clock)                        # b -> c
-    assert _live_name() == "c"
-    _tick(r, clock)                        # c full; a's reset is still ahead
-    assert _live_name() == "c"
-    assert alerts.sent[-1][0] == "rotate-none"
-    clock.now = reset                      # a's reset passes (the tick adds a read)
-    _tick(r, clock)
-    assert _live_name() == "a"
-
-
-def test_with_none_left_it_stays_and_alerts_once(rot) -> None:
-    r, alerts, clock, usage = rot(accounts=("a",))
-    usage["windows"] = [(100.0, None)]
-    for _ in range(3):
-        _tick(r, clock)
-    assert _live_name() == "a"
-    assert [e for e, _ in alerts.sent] == ["rotate-none"]
-    assert "a is at 100%" in alerts.sent[0][1]
-
-
-def test_unknown_usage_never_rotates_and_alerts_once_after_an_hour(rot) -> None:
+def test_unknown_usage_alerts_once_after_an_hour(rot) -> None:
     r, alerts, clock, usage = rot()
     usage["windows"] = None
     for _ in range(int(ca.UNKNOWN_ALERT_S // ca.USAGE_EVERY_S) + 3):
         _tick(r, clock)
-    assert _live_name() == "a"
     assert [e for e, _ in alerts.sent] == ["usage-unknown"]
     usage["windows"] = [(5.0, None)]
     _tick(r, clock)
@@ -1592,56 +1562,24 @@ def test_unknown_usage_never_rotates_and_alerts_once_after_an_hour(rot) -> None:
     assert len(alerts.sent) == 1
 
 
-def test_no_second_switch_until_the_next_read(rot, monkeypatch) -> None:
+def test_no_second_read_until_the_interval(rot) -> None:
     r, alerts, clock, usage = rot()
-    usage["windows"] = [(99.0, None)]
+    reads = []
+    r.read = lambda: reads.append(1) or [(10.0, None)]
     _tick(r, clock)
-    r.check([])                             # same tick window: no read, no switch
     r.check([])
-    assert _live_name() == "b"
-    assert [e for e, _ in alerts.sent] == ["rotated"]
+    r.check([])
+    assert len(reads) == 1
 
 
-def test_another_claude_blocks_the_switch_and_alerts_once(rot, monkeypatch) -> None:
-    r, alerts, clock, usage = rot()
-    stopped = []
-    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: stopped.append(sids))
-    monkeypatch.setattr(ca, "other_claudes", lambda cfg: [4242])
-    usage["windows"] = [(99.0, None)]
-    _tick(r, clock)
-    _tick(r, clock)
-    assert _live_name() == "a" and stopped == []
-    assert [e for e, _ in alerts.sent] == ["rotate-blocked"]
-
-
-def test_the_agents_own_claudes_dont_block_it(rot, monkeypatch, auth_home: Path) -> None:
-    r, alerts, clock, usage = rot()
-    agent = ca.create(r.cfg, "Builder")
-    monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 777, ""))
-    claudes = [777]
-    monkeypatch.setattr(ca, "other_claudes", lambda cfg: list(claudes))
-    stopped = []
-
-    def stop(*sids, wait=20.0):
-        stopped.append(sids)
-        claudes.clear()
-    monkeypatch.setattr(ca, "stop", stop)
-    usage["windows"] = [(99.0, None)]
-    _tick(r, clock, [agent])
-    # Not blocked: `auth b` runs (and stops the agents itself).
-    assert r.run_auth.ran == ["b"] and _live_name() == "b"
-    # The account switched away from keeps its newest tokens.
-    assert ca.saved_accounts()["a"]["claudeAiOauth"]["refreshToken"] == "tok-a"
-
-
-def test_email_shaped_names_turn_rotation_off(rot, capsys) -> None:
+def test_email_shaped_names_turn_alerts_off(rot, capsys) -> None:
     r, alerts, clock, usage = rot(accounts=("a", "x@example.com"))
     assert r.cfg.accounts == []
     out = capsys.readouterr().out
     assert "1 name(s)" in out and "example.com" not in out
     usage["windows"] = [(99.0, None)]
     _tick(r, clock)
-    assert _live_name() == "a"
+    assert alerts.sent == []
 
 
 class _Opener:

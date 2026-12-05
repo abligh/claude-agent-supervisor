@@ -42,8 +42,9 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
                                             or log in by hand and save it as NAME;
                                             then check every agent comes back
 
-With AGENTS_ACCOUNTS, the supervisor also rotates every agent to the next
-saved account when the live one's usage nears its limit (see README.md).
+With AGENTS_ACCOUNTS, the supervisor also alerts when the live account's
+usage nears its limit, naming the saved accounts to switch to with `auth`
+(see README.md). It doesn't switch by itself.
 
 Settings: ~/.config/claude-agents/config.env (see config.example.env).
 """
@@ -121,10 +122,10 @@ class Config:
     cpu_weight: str = ""
     # Whether a capped scope can be made here: set by Supervisor.run's probe.
     memory_capped: bool = False
-    # AGENTS_ACCOUNTS: the saved accounts to rotate through, in order; [] is off.
+    # AGENTS_ACCOUNTS: the saved accounts a usage alert names, in order; [] is off.
     accounts: list[str] = field(default_factory=list)
-    # AGENTS_ROTATE_AT: the usage (percent of any window) that rotates.
-    rotate_at: float = 98.0
+    # AGENTS_USAGE_ALERT_AT: the usage (percent of any window) that alerts.
+    alert_at: float = 98.0
 
     @property
     def plugins(self) -> list[str]:
@@ -161,7 +162,7 @@ def load_config(path: Path | None = None) -> Config:
         memory_max=own.get("AGENTS_MEMORY_MAX", "").strip(),
         cpu_weight=own.get("AGENTS_CPU_WEIGHT", "").strip(),
         accounts=[a.lower() for a in own.get("AGENTS_ACCOUNTS", "").replace(",", " ").split()],
-        rotate_at=float(own.get("AGENTS_ROTATE_AT", "98")),
+        alert_at=float(own.get("AGENTS_USAGE_ALERT_AT", "98")),
     )
 
 
@@ -823,7 +824,7 @@ class Supervisor:
         self.not_answering: set[str] = set()  # agents alerted as not answering
         self.account_held: set[str] = set()  # agents held for a moved account
         self.stopping = False
-        self.rotation = Rotation(cfg)
+        self.usage_watch = UsageWatch(cfg)
 
     def tick(self) -> None:
         for entry in legacy_entries(self.cfg.root):
@@ -844,7 +845,7 @@ class Supervisor:
             if sid not in agents:
                 self.waiting.pop(sid)
         self._report_forks(list(agents.values()))
-        self.rotation.check(list(agents.values()))
+        self.usage_watch.check(list(agents.values()))
         for sid, agent in agents.items():
             p = pane(sid)
             if self.cfg.alert_cmd:
@@ -1903,14 +1904,15 @@ def _auth_delete(cfg: Config, name: str) -> None:
     print(f"deleted {name}" + (f" and {dropped} approved account move(s)" if dropped else ""))
 
 
-# --- account rotation ----------------------------------------------------------------
+# --- account usage ---------------------------------------------------------------------
 #
 # With AGENTS_ACCOUNTS, the supervisor reads the live account's usage every
-# USAGE_EVERY_S and, once any window reaches AGENTS_ROTATE_AT percent, switches
-# every agent to the next saved account in that list, as `auth NAME` would. It
-# never logs in: only accounts saved by hand with `auth` are used. The access
-# token goes in a request header and nowhere else: not argv, a log line or an
-# alert. A failed read is logged by its type only, and never rotates.
+# USAGE_EVERY_S and, once any window reaches AGENTS_USAGE_ALERT_AT percent,
+# alerts once, naming the saved accounts in that list and what it knows of
+# each. A person picks one and switches with `auth NAME`; the supervisor never
+# switches by itself (the owner's choice, 2026-12-05; automatic rotation may
+# come later). The access token goes in a request header and nowhere else: not
+# argv, a log line or an alert. A failed read is logged by its type only.
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_BETA = "oauth-2025-04-20"
@@ -1968,45 +1970,34 @@ def read_usage(opener=None) -> list[tuple[float, float | None]] | None:
     return windows
 
 
-def next_account(order: list[str], current: str | None, used_up: dict[str, float],
-                 saved: set[str], now: float) -> str | None:
-    """The account after ``current`` in ``order``, wrapping round, that is
-    saved and not used up with its reset still ahead; None if there is none."""
-    seq = order
-    if current in order:
-        i = order.index(current)
-        seq = order[i + 1:] + order[:i]
-    return next((n for n in seq if n != current and n in saved
-                 and used_up.get(n, 0.0) <= now), None)
-
-
 def bad_account_names(names: list[str]) -> int:
     """How many of ``names`` are not plain account names, or look like a
     login email, which an alert carrying it would leak."""
     return sum(1 for n in names if "@" in n or not ACCOUNT_RE.fullmatch(n))
 
 
-class Rotation:
-    """The supervisor's account rotation (off without AGENTS_ACCOUNTS)."""
+def _clock_text(at: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(at))
 
-    def __init__(self, cfg: Config, read=None, clock=time.time, run_auth=None) -> None:
+
+class UsageWatch:
+    """The supervisor's usage alert (off without AGENTS_ACCOUNTS)."""
+
+    def __init__(self, cfg: Config, read=None, clock=time.time) -> None:
         self.cfg = cfg
         self.read = read or read_usage
         self.clock = clock
-        self.run_auth = run_auth or _spawn_auth
-        self.child = None  # the `auth NAME` switching now, and what it switches
-        self.switching: tuple[str, str, float] | None = None
         self.next_read = 0.0
         self.unknown_since: float | None = None
         self.said: set[str] = set()  # alerts sent once until things change
         if cfg.accounts and (bad := bad_account_names(cfg.accounts)):
             log(f"AGENTS_ACCOUNTS: {bad} name(s) look like a login email or aren't "
-                "account names; rotation is off (save them under plain names with `auth`)")
+                "account names; usage alerts are off (save them under plain names with `auth`)")
             cfg.accounts = []
 
-    def _once(self, event: str, text: str) -> None:
-        if event not in self.said and send_alert(self.cfg, None, event, text):
-            self.said.add(event)
+    def _once(self, event: str, key: str, text: str) -> None:
+        if key not in self.said and send_alert(self.cfg, None, event, text):
+            self.said.add(key)
 
     def _used_up(self) -> dict[str, float]:
         got = read_json(state_dir() / ACCOUNTS_FILE).get("used_up")
@@ -2020,8 +2011,6 @@ class Rotation:
     def check(self, agents: list[Agent]) -> None:
         if not self.cfg.accounts:
             return
-        if self.child is not None and not self._switched():
-            return  # one switch at a time
         now = self.clock()
         if now < self.next_read:
             return
@@ -2030,79 +2019,47 @@ class Rotation:
         if windows is None:
             self.unknown_since = self.unknown_since or now
             if now - self.unknown_since >= UNKNOWN_ALERT_S:
-                self._once("usage-unknown", f"{self.cfg.host}: the Claude account's usage "
-                           f"has been unknown for {_minutes(now - self.unknown_since)}")
+                self._once("usage-unknown", "usage-unknown",
+                           f"{self.cfg.host}: the Claude account's usage has been unknown "
+                           f"for {_minutes(now - self.unknown_since)}")
             return
         self.unknown_since = None
         self.said.discard("usage-unknown")
         top = max(u for u, _ in windows)
-        if top < self.cfg.rotate_at:
-            self.said -= {"rotate-none", "rotate-blocked"}
-            return
         try:
             live = live_account()
         except SystemExit:  # a mixed pair: `auth` and a person sort that out
-            log("usage: the live account files are a mixed pair; not rotating")
+            log("usage: the live account files are a mixed pair; no alert")
             return
         saved = saved_accounts()
         current = next((n for n, a in saved.items() if live and _uuid(a) == _uuid(live)), None)
+        key = f"usage-high {current}"
+        if top < self.cfg.alert_at:
+            self.said.discard(key)
+            return
         used = {n: t for n, t in self._used_up().items() if t > now}
+        resets = [r for u, r in windows if u >= self.cfg.alert_at and r]
         if current:
-            used[current] = max((r for u, r in windows if u >= self.cfg.rotate_at and r),
-                                default=now + NO_RESET_S)
+            used[current] = max(resets, default=now + NO_RESET_S)
         self._save_used_up(used)
-        name = next_account(self.cfg.accounts, current, used, set(saved), now)
         shown = current if current in self.cfg.accounts else "the account in use"
-        if name is None:
-            self._once("rotate-none", f"{self.cfg.host}: {shown} is at {top:.0f}% and no "
-                       "other account in AGENTS_ACCOUNTS is free; staying on it")
-            return
-        ours = {p.pid for a in agents if (p := pane(a.sid)) and not p.dead}
-        if others := [x for x in other_claudes(self.cfg) if x not in ours]:
-            self._once("rotate-blocked", f"{self.cfg.host}: {shown} is at {top:.0f}%, but "
-                       f"{len(others)} claude process(es) outside the supervisor run; "
-                       f"not switching to {name}")
-            return
-        self.switch(agents, shown, name, top)
-
-    def switch(self, agents: list[Agent], shown: str, name: str, top: float) -> None:
-        """Switch as `claude-agents auth NAME` does, by running it: it moves
-        the agents between saved accounts and checks each one comes back,
-        while this loop goes on starting them. Its result is read on a later
-        tick (`_switched`)."""
-        log(f"usage: {shown} at {top:.0f}%; switching every agent to {name}")
-        self.child = self.run_auth(name)
-        self.switching = (shown, name, top)
-
-    def _switched(self) -> bool:
-        """Whether the running switch has ended; if so, report it."""
-        rc = self.child.poll()
-        if rc is None:
-            return False
-        out = self.child.stdout.read() if self.child.stdout else ""
-        shown, name, top = self.switching
-        self.child = self.switching = None
-        report = "\n".join(line.strip() for line in out.splitlines()
-                            if line.startswith("  ") or "claude-agents:" in line)
-        if rc == 0:
-            self.said -= {"rotate-none", "rotate-blocked"}
-            log(f"usage: switched every agent to {name}")
-            send_alert(self.cfg, None, "rotated",
-                       f"{self.cfg.host}: {shown} reached {top:.0f}%; agents switched to "
-                       f"{name}\n{report}")
-        else:
-            log(f"usage: the switch to {name} didn't finish cleanly (exit {rc})")
-            send_alert(self.cfg, None, "rotate-incomplete",
-                       f"{self.cfg.host}: {shown} reached {top:.0f}%; the switch to {name} "
-                       f"didn't finish cleanly (exit {rc}):\n{report}")
-        return True
-
-
-def _spawn_auth(name: str):
-    """Run `claude-agents auth NAME` in the background, its output kept."""
-    return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "auth", name],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        listed = []
+        for n in self.cfg.accounts:
+            if n == current:
+                what = "in use"
+            elif n not in saved:
+                what = "not saved"
+            elif n in used:
+                what = f"used up until {_clock_text(used[n])}"
+            else:
+                what = "usage unknown until in use"
+            listed.append(f"{n} ({what})")
+        log(f"usage: {shown} at {top:.0f}%; alerting")
+        self._once("usage-high", key,
+                   f"{self.cfg.host}: {shown} is at {top:.0f}% of a usage window"
+                   + (f" (it resets {_clock_text(max(resets))})" if resets else "")
+                   + ". Saved accounts: " + ", ".join(listed) + ". To move every agent: "
+                   "`claude-agents auth NAME`.")
 
 
 def main(argv: list[str] | None = None) -> None:

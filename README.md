@@ -218,33 +218,27 @@ active" is sent a short message saying it was restarted. It then prints one
 line per agent (name, session ID, remote control, state) and exits 1 if any
 didn't come back.
 
-**Rotating accounts when one is nearly used up.** With `AGENTS_ACCOUNTS`
-(saved account names, in order), the supervisor reads the live account's
-usage every 5 minutes (`GET https://api.anthropic.com/api/oauth/usage`, with
-the live access token in the `Authorization` header only, through no proxy
-and following no redirect). When any usage window reaches `AGENTS_ROTATE_AT`
-percent (default 98), it switches every agent to the next saved account in
-the list, wrapping round, by running `claude-agents auth NAME` in the
-background: the switch, the move between saved accounts and the check that
-every agent comes back are `auth`'s, and the supervisor goes on starting the
-agents meanwhile. One switch at a time: no usage is read while one runs. It skips
-an account it rotated away from until that account's window resets (an hour
-if the read gave no reset time; kept in the state directory's
-`accounts.json`). It never logs in: only accounts already saved with `auth`
-are used, and a name not saved is skipped. Through `AGENTS_ALERT_CMD`, with
-`$ALERT_AGENT` empty, it says `rotated` (old and new names, and `auth`'s
-line per agent) when a switch ends cleanly, and `rotate-incomplete`, with
-those lines, when `auth` exits non-zero: an agent that didn't come back,
-such as one at a login screen because the account's saved login has
-expired.
-It says `rotate-none` once when no account is free (it then stays where it
-is), and `rotate-blocked` once when a `claude` process outside the
-supervisor runs, which it won't stop (it switches at a later read, once it
-can). It says `usage-unknown` once when reads have failed for an hour. A
-failed read never rotates, and is logged by its type only. Since alerts carry
-the names, a name that looks like a login email turns rotation off at start,
-with a log line that doesn't print it: save the accounts under plain names
-(`claude-agents auth work-1`). Unset: no reads, nothing changes.
+**An alert when the account is nearly used up.** With `AGENTS_ACCOUNTS`
+(saved account names, in the order the alert lists them), the supervisor
+reads the live account's usage every 5 minutes (`GET
+https://api.anthropic.com/api/oauth/usage`, with the live access token in
+the `Authorization` header only, through no proxy and following no
+redirect). When any usage window reaches `AGENTS_USAGE_ALERT_AT` percent
+(default 98), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
+`$ALERT_AGENT` empty), naming the account in use, when its window resets,
+and each listed account with what it knows of it: in use, used up until a
+time (an account it saw at the mark while in use, until its window resets;
+an hour if the read gave no reset time; kept in the state directory's
+`accounts.json`), not saved, or unknown until in use (only the live
+account's usage can be read). A person then picks one and switches with
+`claude-agents auth NAME`. **It never switches by itself**: which account
+comes next matters, so that is the owner's choice for now. It alerts again
+only once the usage has dropped below the mark, or for another account. It
+says `usage-unknown` once when reads have failed for an hour; a failed read
+is logged by its type only. Since alerts carry the names, a name that looks
+like a login email turns the alerts off at start, with a log line that
+doesn't print it: save the accounts under plain names (`claude-agents auth
+work-1`). Unset: no reads.
 
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
 while it has a background task running makes Claude Code offer "move to
