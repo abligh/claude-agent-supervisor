@@ -1032,7 +1032,7 @@ def auth_home(home: Path, monkeypatch) -> Path:
     monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
     monkeypatch.setattr(ca, "other_claudes", lambda cfg: [])
     # No tmux here: the check after a switch has its own tests.
-    monkeypatch.setattr(ca, "settle", lambda agents: ([], True))
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: ([], True))
     return home
 
 
@@ -1393,6 +1393,54 @@ def test_settle_copies_a_session_the_dialog_offers_no_dont_ask_for(
                      f"as a copy of {a.sid}, under a new session ID and so a new XMPP address"]
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_failed_move_to_the_copy_leaves_the_old_agent(home: Path, monkeypatch,
+                                                         linked: bool) -> None:
+    cfg = _cfg(home)
+    elsewhere = home / "work"
+    elsewhere.mkdir()
+    a = ca.create(cfg, "Builder", dir=str(elsewhere) if linked else None, model="m")
+    _conversation(a.real, a.sid, age=60)
+    (a.real / "notes.txt").write_text("kept\n")
+    new = str(uuid.uuid4())
+    _conversation(a.real, new)
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    real_save = ca.Agent.save
+
+    def save(self):
+        if self.sid == new:
+            raise OSError("disk full")
+        real_save(self)
+    monkeypatch.setattr(ca.Agent, "save", save)
+    with pytest.raises(OSError):
+        ca.take_copy(a, new)
+    assert [x.sid for x in ca.list_agents(cfg.root)] == [a.sid]
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert (a.real / "notes.txt").read_text() == "kept\n"
+    assert a.worktree.is_symlink() == linked
+    assert not (cfg.root / f"{new}.worktree").exists()
+    assert not (cfg.root / f"{new}.json").exists()
+
+
+def test_auth_alerts_for_each_agent_moved_onto_a_copy(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    new = ca.Agent(str(uuid.uuid4()), cfg.root, {"name": "reviewer"})
+
+    def settle(agents, copied=None, **kw):
+        copied.append((new, a.sid))
+        return [], True
+    monkeypatch.setattr(ca, "settle", settle)
+    ca.cmd_auth(cfg, _args(name="second"))
+    [(event, text)] = alerts.sent
+    assert event == "session-copied"
+    assert f"session {a.sid} is now {new.sid}" in text and "XMPP address" in text
+
+
 def test_settle_confirms_a_copy_then_takes_it(home: Path, monkeypatch) -> None:
     cfg = _cfg(home)
     a = ca.create(cfg, "Builder")
@@ -1474,7 +1522,7 @@ def test_auth_reports_and_exits_1_when_one_doesnt_come_back(auth_home: Path, mon
     _saved(auth_home, "second", "uuid-b")
     _saved(auth_home, "first", "uuid-a")
     _agent(auth_home, "reviewer")
-    monkeypatch.setattr(ca, "settle", lambda agents: (["reviewer (x): stuck at: y"], False))
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: (["reviewer (x): stuck at: y"], False))
     with pytest.raises(SystemExit, match="not every agent came back"):
         ca.cmd_auth(cfg, _args(name="second"))
     assert "reviewer (x): stuck at: y" in capsys.readouterr().out
@@ -1513,7 +1561,7 @@ def test_auth_marks_the_switch_afresh_before_its_check(auth_home: Path, monkeypa
     marks = []
     real = ca.mark_switching
     monkeypatch.setattr(ca, "mark_switching", lambda on: (marks.append(on), real(on)))
-    monkeypatch.setattr(ca, "settle", lambda agents: (marks.append("settle"), ([], True))[1])
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: (marks.append("settle"), ([], True))[1])
     ca.cmd_auth(cfg, _args(name="second"))
     assert marks[-3:] == [True, "settle", False]
 

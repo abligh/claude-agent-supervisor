@@ -1639,9 +1639,17 @@ def cmd_auth(cfg: Config, args) -> None:
         if not resumed:
             return
         mark_switching(True)  # afresh: a login by hand may have taken a while
-        lines, ok = settle(resumed)
+        copies: list = []
+        lines, ok = settle(resumed, copied=copies)
     finally:
         mark_switching(False)
+    for b, old in copies:
+        # Its peers reach it by an address made from the session ID.
+        if cfg.alert_cmd:
+            send_alert(cfg, b, "session-copied",
+                       f"{b.name} on {cfg.host} carries on as a copy of its session after "
+                       f"`claude-agents auth`: session {old} is now {b.sid}, so its XMPP "
+                       "address has changed with it")
     print("after the switch:")
     for line in lines:
         print("  " + line)
@@ -1794,7 +1802,8 @@ def _keys(sid: str, *keys: str, literal: bool = False) -> None:
 
 
 def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
-           clock=time.monotonic, sleep=time.sleep) -> tuple[list[str], bool]:
+           clock=time.monotonic, sleep=time.sleep,
+           copied: list | None = None) -> tuple[list[str], bool]:
     """After `auth`'s switch, until each agent is back at work with remote
     control or ``wait`` runs out: answer the account dialog with "don't ask
     again" (only here, inside the switch), confirm it, discard an unsent
@@ -1804,7 +1813,8 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
     copy is a new session, with a new ID, so the agent's record is moved to
     it (`take_copy`) and the supervisor resumes the copy. Without either
     choice, the agent is stopped and left for a person. Returns (one line
-    per agent, all back)."""
+    per agent, all back). Each agent moved onto a copy is added to
+    ``copied`` as (its new Agent, its old session ID)."""
     agents = list(agents)
     st = {a.sid: {"tries": 0, "restarted": False, "done": None, "before": None,
                   "copied": None} for a in agents}
@@ -1825,6 +1835,8 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
                         continue
                     log(f"{a.name}: carries on as its copy {new} (was {a.sid})")
                     v.update(before=None, copied=a.sid, restarted=True)
+                    if copied is not None:
+                        copied.append((b, a.sid))
                     agents[i] = b
                     st[b.sid] = v
                     continue
@@ -1909,9 +1921,10 @@ def take_copy(a: Agent, new: str) -> Agent:
     Code made on the account dialog: the same name, directory and every
     field of its record but the ID, recording ``copied_from``. The old
     record goes to .retired (its directory is the copy's now; nothing is
-    deleted, its conversation included), and the supervisor
-    resumes the copy. The conversation is in place before the record
-    appears, as in ``adopt``."""
+    deleted, its conversation included), and the supervisor resumes the
+    copy. The new record is written before the old one leaves, and a
+    step that fails undoes the ones before it, so the name always has an
+    agent: the old one, stopped, if the move didn't finish."""
     if not SID_RE.match(new):
         raise RuntimeError(f"{new!r} is not a session ID")
     a.update(stopped=True)
@@ -1920,16 +1933,35 @@ def take_copy(a: Agent, new: str) -> Agent:
                             if k != "stopped"})
     b.meta["copied_from"] = a.sid
     old_wt, real = a.worktree, a.real
-    if old_wt.is_symlink():
-        b.worktree.symlink_to(os.readlink(old_wt))
-        old_wt.unlink()
-    else:
-        _copy_conversation(new, real, b.worktree)
-        _relocate(old_wt, b.worktree)
-    b.save()
     retired = a.root / ".retired"
-    retired.mkdir(exist_ok=True)
-    a.json_path.rename(retired / a.json_path.name)
+    undo: list = []
+    try:
+        if old_wt.is_symlink():
+            b.worktree.symlink_to(os.readlink(old_wt))
+            undo.append(b.worktree.unlink)
+        else:
+            copied = project_dir(b.worktree.resolve())
+            _copy_conversation(new, real, b.worktree)
+            undo.append(lambda: ((copied / f"{new}.jsonl").unlink(missing_ok=True),
+                                 shutil.rmtree(copied / new, ignore_errors=True)))
+            _relocate(old_wt, b.worktree)
+            undo.append(lambda: _relocate(b.worktree, old_wt))
+        # The new record before the old one leaves (as in `adopt`, the JSON
+        # comes once the directory is in place).
+        b.save()
+        undo.append(lambda: b.json_path.unlink(missing_ok=True))
+        retired.mkdir(exist_ok=True)
+        a.json_path.rename(retired / a.json_path.name)
+        undo.append(lambda: (retired / a.json_path.name).rename(a.json_path))
+        if old_wt.is_symlink():
+            old_wt.unlink()
+    except BaseException:
+        for step in reversed(undo):
+            try:
+                step()
+            except (OSError, RuntimeError) as exc:
+                log(f"{a.name}: undoing the move to its copy: {exc}")
+        raise
     return b
 
 

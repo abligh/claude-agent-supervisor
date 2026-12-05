@@ -219,7 +219,11 @@ filed `auth` moves the agent onto it: same name, same directory, every field
 of its record but the ID, plus `copied_from`. The old record goes to
 `.retired` (nothing is deleted), and the supervisor resumes the copy, which
 also starts remote control. The agent's line in the report says it carries
-on as a copy, and so under a new XMPP address. A dialog with neither choice
+on as a copy, and so under a new XMPP address, and with `$AGENTS_ALERT_CMD`
+an alert (`session-copied`) names the old and new session IDs, since that
+address is how its peers reach it. The new record is written before the
+old one leaves, and a step that fails is undone, so the name always has an
+agent (the old one, stopped, if the move didn't finish). A dialog with neither choice
 stops the agent and leaves it for a person. Each agent that comes back at work with "/remote-control is
 active" is sent a short message saying it was restarted. It then prints one
 line per agent (name, session ID, remote control, state) and exits 1 if any
