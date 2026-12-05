@@ -229,6 +229,28 @@ active" is sent a short message saying it was restarted. It then prints one
 line per agent (name, session ID, remote control, state) and exits 1 if any
 didn't come back.
 
+**An alert when the account is nearly used up.** With `AGENTS_ACCOUNTS`
+(saved account names, in the order the alert lists them), the supervisor
+reads the live account's usage every 5 minutes (`GET
+https://api.anthropic.com/api/oauth/usage`, with the live access token in
+the `Authorization` header only, through no proxy and following no
+redirect). When any usage window reaches `AGENTS_USAGE_ALERT_AT` percent
+(default 98), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
+`$ALERT_AGENT` empty), naming the account in use, when its window resets,
+and each listed account with what it knows of it: in use, used up until a
+time (an account it saw at the mark while in use, until its window resets;
+an hour if the read gave no reset time; kept in the state directory's
+`accounts.json`), not saved, or unknown until in use (only the live
+account's usage can be read). A person then picks one and switches with
+`claude-agents auth NAME`. **It never switches by itself**: which account
+comes next matters, so that is the owner's choice for now. It alerts again
+only once the usage has dropped below the mark, or for another account. It
+says `usage-unknown` once when reads have failed for an hour; a failed read
+is logged by its type only. Since alerts carry the names, a name that looks
+like a login email turns the alerts off at start, with a log line that
+doesn't print it: save the accounts under plain names (`claude-agents auth
+work-1`). Unset: no reads.
+
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
 while it has a background task running makes Claude Code offer "move to
 background and exit". That forks the session under Claude Code's daemon, and

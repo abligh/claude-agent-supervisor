@@ -42,6 +42,10 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
                                             or log in by hand and save it as NAME;
                                             then check every agent comes back
 
+With AGENTS_ACCOUNTS, the supervisor also alerts when the live account's
+usage nears its limit, naming the saved accounts to switch to with `auth`
+(see README.md). It doesn't switch by itself.
+
 Settings: ~/.config/claude-agents/config.env (see config.example.env).
 """
 
@@ -59,6 +63,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -117,11 +122,28 @@ class Config:
     cpu_weight: str = ""
     # Whether a capped scope can be made here: set by Supervisor.run's probe.
     memory_capped: bool = False
+    # AGENTS_ACCOUNTS: the saved accounts a usage alert names, in order; [] is off.
+    accounts: list[str] = field(default_factory=list)
+    # AGENTS_USAGE_ALERT_AT: the usage (percent of any window) that alerts.
+    alert_at: float = 98.0
 
     @property
     def plugins(self) -> list[str]:
         """Plugins to enable for agents: those behind ``plugin:NAME@MARKET`` channels."""
         return [c.split(":", 1)[1] for c in self.channels if c.startswith("plugin:")]
+
+
+def _alert_at(text: str) -> float:
+    """AGENTS_USAGE_ALERT_AT as a percentage; a value that isn't one is
+    logged and the default used, so it never stops the supervisor."""
+    try:
+        got = float(text)
+    except ValueError:
+        got = None
+    if got is None or not 0 < got <= 100:
+        log(f"AGENTS_USAGE_ALERT_AT={text!r} isn't a percentage; using 98")
+        return 98.0
+    return got
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -152,6 +174,8 @@ def load_config(path: Path | None = None) -> Config:
         host=own.get("AGENTS_HOST", "") or socket.gethostname().split(".")[0],
         memory_max=own.get("AGENTS_MEMORY_MAX", "").strip(),
         cpu_weight=own.get("AGENTS_CPU_WEIGHT", "").strip(),
+        accounts=[a.lower() for a in own.get("AGENTS_ACCOUNTS", "").replace(",", " ").split()],
+        alert_at=_alert_at(own.get("AGENTS_USAGE_ALERT_AT", "98")),
     )
 
 
@@ -774,18 +798,22 @@ class Waiting:
     retry_at: float = 0.0
 
 
-def send_alert(cfg: Config, agent: Agent, event: str, text: str) -> bool:
-    """Run AGENTS_ALERT_CMD with the text on stdin. True if it succeeded."""
-    env = dict(os.environ, ALERT_EVENT=event, ALERT_AGENT=agent.name,
-               ALERT_SESSION=agent.sid, ALERT_HOST=cfg.host)
+def send_alert(cfg: Config, agent: Agent | None, event: str, text: str) -> bool:
+    """Run AGENTS_ALERT_CMD with the text on stdin. True if it succeeded.
+    ``agent`` None: about the host, not one agent (ALERT_AGENT and
+    ALERT_SESSION empty)."""
+    if not cfg.alert_cmd:
+        return False
+    env = dict(os.environ, ALERT_EVENT=event, ALERT_AGENT=agent.name if agent else "",
+               ALERT_SESSION=agent.sid if agent else "", ALERT_HOST=cfg.host)
     try:
         r = subprocess.run(["sh", "-c", cfg.alert_cmd], input=text, text=True, env=env,
                            capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        log(f"{agent.name}: alert command failed: {exc}")
+        log(f"{agent.name if agent else cfg.host}: alert command failed: {exc}")
         return False
     if r.returncode != 0:
-        log(f"{agent.name}: alert command exited {r.returncode}: "
+        log(f"{agent.name if agent else cfg.host}: alert command exited {r.returncode}: "
             f"{(r.stderr or r.stdout).strip()[:200]}")
         return False
     return True
@@ -809,6 +837,7 @@ class Supervisor:
         self.not_answering: set[str] = set()  # agents alerted as not answering
         self.account_held: set[str] = set()  # agents held for a moved account
         self.stopping = False
+        self.usage_watch = UsageWatch(cfg)
 
     def tick(self) -> None:
         for entry in legacy_entries(self.cfg.root):
@@ -829,6 +858,7 @@ class Supervisor:
             if sid not in agents:
                 self.waiting.pop(sid)
         self._report_forks(list(agents.values()))
+        self.usage_watch.check(list(agents.values()))
         for sid, agent in agents.items():
             p = pane(sid)
             if self.cfg.alert_cmd:
@@ -1990,6 +2020,165 @@ def _auth_delete(cfg: Config, name: str) -> None:
         return
     dropped = forget_moves(uid) if uid else 0
     print(f"deleted {name}" + (f" and {dropped} approved account move(s)" if dropped else ""))
+
+
+# --- account usage ---------------------------------------------------------------------
+#
+# With AGENTS_ACCOUNTS, the supervisor reads the live account's usage every
+# USAGE_EVERY_S and, once any window reaches AGENTS_USAGE_ALERT_AT percent,
+# alerts once, naming the saved accounts in that list and what it knows of
+# each. A person picks one and switches with `auth NAME`; the supervisor never
+# switches by itself (the owner's choice, 2026-12-05; automatic rotation may
+# come later). The access token goes in a request header and nowhere else: not
+# argv, a log line or an alert. A failed read is logged by its type only.
+
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+USAGE_BETA = "oauth-2025-04-20"
+USAGE_EVERY_S = 300.0
+# How long reads may fail before one "usage unknown" alert.
+UNKNOWN_ALERT_S = 3600.0
+# How long an account counts as used up when the read gave no reset time.
+NO_RESET_S = 3600.0
+ACCOUNTS_FILE = "accounts.json"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow no redirect: the token must reach only USAGE_URL."""
+
+    def redirect_request(self, *args, **kwargs):  # noqa: D102
+        return None
+
+
+def _usage_opener():
+    # No proxy (an empty ProxyHandler ignores *_proxy variables) and no redirects.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def _epoch(value) -> float | None:
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def read_usage(opener=None) -> list[tuple[float, float | None]] | None:
+    """[(utilization percent, reset time or None)] for each usage window of
+    the live account, or None when it can't be read (logged by type only)."""
+    oauth = read_json(_live_files()[1]).get("claudeAiOauth")
+    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+    if not isinstance(token, str) or not token:
+        log("usage: no access token in the live account")
+        return None
+    req = urllib.request.Request(USAGE_URL, headers={
+        "Authorization": f"Bearer {token}", "anthropic-beta": USAGE_BETA})
+    try:
+        with (opener or _usage_opener()).open(req, timeout=20) as r:
+            body = json.loads(r.read())
+    except Exception as exc:  # noqa: BLE001 - its type only, never its text
+        log(f"usage: read failed ({type(exc).__name__})")
+        return None
+    windows = []
+    for w in body.values() if isinstance(body, dict) else ():
+        u = w.get("utilization") if isinstance(w, dict) else None
+        if isinstance(u, (int, float)) and not isinstance(u, bool):
+            windows.append((float(u), _epoch(w.get("resets_at"))))
+    if not windows:
+        log("usage: read failed (no usage windows)")
+        return None
+    return windows
+
+
+def bad_account_names(names: list[str]) -> int:
+    """How many of ``names`` are not plain account names, or look like a
+    login email, which an alert carrying it would leak."""
+    return sum(1 for n in names if "@" in n or not ACCOUNT_RE.fullmatch(n))
+
+
+def _clock_text(at: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(at))
+
+
+class UsageWatch:
+    """The supervisor's usage alert (off without AGENTS_ACCOUNTS)."""
+
+    def __init__(self, cfg: Config, read=None, clock=time.time) -> None:
+        self.cfg = cfg
+        self.read = read or read_usage
+        self.clock = clock
+        self.next_read = 0.0
+        self.unknown_since: float | None = None
+        self.said: set[str] = set()  # alerts sent once until things change
+        if cfg.accounts and (bad := bad_account_names(cfg.accounts)):
+            log(f"AGENTS_ACCOUNTS: {bad} name(s) look like a login email or aren't "
+                "account names; usage alerts are off (save them under plain names with `auth`)")
+            cfg.accounts = []
+
+    def _once(self, event: str, key: str, text: str) -> None:
+        if key not in self.said and send_alert(self.cfg, None, event, text):
+            self.said.add(key)
+
+    def _used_up(self) -> dict[str, float]:
+        got = read_json(state_dir() / ACCOUNTS_FILE).get("used_up")
+        return {k: float(v) for k, v in got.items()
+                if isinstance(v, (int, float))} if isinstance(got, dict) else {}
+
+    def _save_used_up(self, used: dict[str, float]) -> None:
+        state_dir().mkdir(parents=True, exist_ok=True)
+        _write_600(state_dir() / ACCOUNTS_FILE, {"used_up": used})
+
+    def check(self, agents: list[Agent]) -> None:
+        if not self.cfg.accounts:
+            return
+        now = self.clock()
+        if now < self.next_read:
+            return
+        self.next_read = now + USAGE_EVERY_S
+        windows = self.read()
+        if windows is None:
+            self.unknown_since = self.unknown_since or now
+            if now - self.unknown_since >= UNKNOWN_ALERT_S:
+                self._once("usage-unknown", "usage-unknown",
+                           f"{self.cfg.host}: the Claude account's usage has been unknown "
+                           f"for {_minutes(now - self.unknown_since)}")
+            return
+        self.unknown_since = None
+        self.said.discard("usage-unknown")
+        top = max(u for u, _ in windows)
+        try:
+            live = live_account()
+        except SystemExit:  # a mixed pair: `auth` and a person sort that out
+            log("usage: the live account files are a mixed pair; no alert")
+            return
+        saved = saved_accounts()
+        current = next((n for n, a in saved.items() if live and _uuid(a) == _uuid(live)), None)
+        key = f"usage-high {current}"
+        if top < self.cfg.alert_at:
+            self.said.discard(key)
+            return
+        used = {n: t for n, t in self._used_up().items() if t > now}
+        resets = [r for u, r in windows if u >= self.cfg.alert_at and r]
+        if current:
+            used[current] = max(resets, default=now + NO_RESET_S)
+        self._save_used_up(used)
+        shown = current if current in self.cfg.accounts else "the account in use"
+        listed = []
+        for n in self.cfg.accounts:
+            if n == current:
+                what = "in use"
+            elif n not in saved:
+                what = "not saved"
+            elif n in used:
+                what = f"used up until {_clock_text(used[n])}"
+            else:
+                what = "usage unknown until in use"
+            listed.append(f"{n} ({what})")
+        if key not in self.said:
+            log(f"usage: {shown} at {top:.0f}%; alerting")
+        self._once("usage-high", key,
+                   f"{self.cfg.host}: {shown} is at {top:.0f}% of a usage window"
+                   + (f" (it resets {_clock_text(max(resets))})" if resets else "")
+                   + ". Saved accounts: " + ", ".join(listed) + ". To move every agent: "
+                   "`claude-agents auth NAME`.")
 
 
 def main(argv: list[str] | None = None) -> None:
