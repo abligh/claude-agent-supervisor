@@ -1547,6 +1547,9 @@ def test_the_threshold_is_configurable(rot, tmp_path: Path) -> None:
     cfg = ca.load_config(tmp_path / "c.env")
     assert (cfg.accounts, cfg.alert_at) == (["a", "b"], 90.0)
     assert ca.load_config(tmp_path / "none.env").accounts == []
+    for bad in ("high", "0", "150"):
+        (tmp_path / "b.env").write_text(f"AGENTS_ACCOUNTS=a\nAGENTS_USAGE_ALERT_AT={bad}\n")
+        assert ca.load_config(tmp_path / "b.env").alert_at == 98.0
 
 
 def test_unknown_usage_alerts_once_after_an_hour(rot) -> None:

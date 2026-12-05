@@ -133,6 +133,19 @@ class Config:
         return [c.split(":", 1)[1] for c in self.channels if c.startswith("plugin:")]
 
 
+def _alert_at(text: str) -> float:
+    """AGENTS_USAGE_ALERT_AT as a percentage; a value that isn't one is
+    logged and the default used, so it never stops the supervisor."""
+    try:
+        got = float(text)
+    except ValueError:
+        got = None
+    if got is None or not 0 < got <= 100:
+        log(f"AGENTS_USAGE_ALERT_AT={text!r} isn't a percentage; using 98")
+        return 98.0
+    return got
+
+
 def load_config(path: Path | None = None) -> Config:
     """KEY=VALUE lines. AGENTS_* configure this program; everything else is
     passed to each agent's environment (a channel's settings, for instance)."""
@@ -162,7 +175,7 @@ def load_config(path: Path | None = None) -> Config:
         memory_max=own.get("AGENTS_MEMORY_MAX", "").strip(),
         cpu_weight=own.get("AGENTS_CPU_WEIGHT", "").strip(),
         accounts=[a.lower() for a in own.get("AGENTS_ACCOUNTS", "").replace(",", " ").split()],
-        alert_at=float(own.get("AGENTS_USAGE_ALERT_AT", "98")),
+        alert_at=_alert_at(own.get("AGENTS_USAGE_ALERT_AT", "98")),
     )
 
 
